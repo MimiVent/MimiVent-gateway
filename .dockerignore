@@ -6,3 +6,8 @@ mosquitto/passwords
 logs
 .git
 *.log
+
+.env.*
+remote/passwords
+remote/tls
+__pycache__

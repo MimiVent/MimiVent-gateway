@@ -12,6 +12,10 @@ NAS Gateway 供可信家庭局域网部署。Remote Gateway/TLS 已验证 ESP32-
 
 > **远程部署状态**：仓库另含 `compose.remote.yaml` 与 Remote URI 支持，供独立公网 Gateway/MQTT TLS 部署。ESP32-C3 开发验收已通过控制、统计、Broker 重启恢复和 BLE OTA 后 MQTT 恢复；WiFi/路由器恢复耗时待补测。NAS Compose 与 NAS `mqtt://` 部署保持原样。
 
+## 部署工具（开发版）
+
+[部署与恢复手册](OPERATIONS.md) 涵盖 NAS 初始化、两种环境的配置预检与健康诊断、冷备和隔离恢复。升级只生成候选目录。现有部署先执行 `python3 scripts/ops.py nas check` 或 `python3 scripts/ops.py remote check`。脚本尚需在真实 Linux Docker 主机完成首装和切换验收。
+
 ## NAS Docker 部署
 
 本节按全新部署编写，命令在 NAS 的 SSH 终端中执行。若使用飞牛 Docker 图形界面，先把项目目录上传到 NAS，再按相同目录和 `.env` 配置创建 Compose 项目。部署前准备：

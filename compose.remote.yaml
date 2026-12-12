@@ -18,7 +18,7 @@ services:
     networks: [mimivent-remote]
 
   gateway:
-    image: ${GATEWAY_IMAGE:-mimivent-gateway:0.2.0-p3-dev}
+    image: ${GATEWAY_IMAGE:-mimivent-gateway:0.2.1}
     build:
       context: .
     restart: unless-stopped

@@ -9,3 +9,5 @@ mimivent-remote-setup-test.png
 remote/tls/*
 !remote/tls/.gitkeep
 node_modules/
+
+__pycache__/
