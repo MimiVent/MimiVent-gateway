@@ -1,14 +1,16 @@
 # MimiVent NAS 网关
 
+> 2026-12-13 发布基线：BLE、NAS、Remote 固件 v0.7.2 均已由维护者确认验收并发布，配套 Android v0.7.2+13 和 Gateway v0.2.1。BLE 可独立使用，NAS 和 Remote 分别使用局域网和远程网关。历史 P3 记录保留当时的验证范围。后续回归需分别记录路由器恢复、Broker 重启和弱网重连耗时，升级仅限同类固件。
+
 > 当前 NAS Gateway 为 `v0.2.1`，配套 App `v0.7.2+13` 和 NAS 固件 `v0.7.2`。
 
-NAS Gateway 供可信家庭局域网部署。Remote Gateway/TLS 已验证 ESP32-C3 控制、统计、Broker 重启恢复与 BLE OTA 后 MQTT 恢复；WiFi/路由器断网恢复未验收，跨类型 OTA 暂不支持。变更见 [CHANGELOG.md](CHANGELOG.md)。
+NAS Gateway 供可信家庭局域网部署。Remote Gateway/TLS 已验证 ESP32-C3 控制、统计、Broker 重启恢复与 BLE OTA 后 MQTT 恢复；WiFi/路由器恢复耗时待补测，跨类型 OTA 暂不支持。变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 局域网内的 HTTPS 控制 API 与 Mosquitto MQTT Broker。设备只保存一个 NAS 服务凭据；Gateway 保存该凭据并代理 MQTT 控制。每部手机使用 Gateway 单独签发的访问凭据，由 Gateway 管理成员权限；设备继续验证服务凭据、请求去重和控制租约。
 
 本版验收使用 NAS 固件 `v0.7.2` 和 App `v0.7.2+13`。首次配置由 App 经 BLE 为设备建立服务凭据，再由 Gateway 核验设备状态并签发手机访问凭据。控制仍使用设备预检与执行两阶段协议；设备使用自身计时拒绝过期请求，不依赖联网校时。App 对结果未知的控制保留原请求，后续点击只查询；核对设备实际状态后，可在 App 中结束上次结果确认。
 
-> **远程部署状态**：仓库另含 `compose.remote.yaml` 与 Remote URI 支持，供独立公网 Gateway/MQTT TLS 部署。ESP32-C3 开发验收已通过控制、统计、Broker 重启恢复和 BLE OTA 后 MQTT 恢复；WiFi/路由器断网恢复尚未验收。NAS Compose 与 NAS `mqtt://` 部署保持原样。
+> **远程部署状态**：仓库另含 `compose.remote.yaml` 与 Remote URI 支持，供独立公网 Gateway/MQTT TLS 部署。ESP32-C3 开发验收已通过控制、统计、Broker 重启恢复和 BLE OTA 后 MQTT 恢复；WiFi/路由器恢复耗时待补测。NAS Compose 与 NAS `mqtt://` 部署保持原样。
 
 ## NAS Docker 部署
 
@@ -238,9 +240,9 @@ docker compose down
 
 `docker compose down` 不会删除 MQTT 持久化数据。证书、`.env`、Mosquitto 密码文件及 `data/` 应纳入 NAS 自己的备份，但不要提交版本库。
 
-## Remote Gateway 与 MQTT TLS（P3 开发验证）
+## Remote Gateway 与 MQTT TLS（v0.2.1）
 
-此部署面向有公网 Linux 主机和域名的用户，与 NAS 部署独立运行。Remote 设备直接连公网 MQTT TLS；不需要 NAS、不包含 NAS Broker 回退。普通手机通过 HTTPS Gateway 访问，BLE 仍是设备本地兜底。Remote 已完成当前 P3 开发验收范围内的 C3 实机控制、统计、Broker 重启恢复和 BLE OTA 后恢复；WiFi/路由器断网恢复及跨类型 OTA 尚未验收。
+此部署面向有公网 Linux 主机和域名的用户，与 NAS 部署独立运行。Remote 设备直接连公网 MQTT TLS；不需要 NAS、不包含 NAS Broker 回退。普通手机通过 HTTPS Gateway 访问，BLE 仍是设备本地兜底。Remote 已完成当前 P3 开发验收范围内的 C3 实机控制、统计、Broker 重启恢复和 BLE OTA 后恢复；WiFi/路由器恢复耗时待补测，跨类型 OTA 暂不支持。
 
 公网主机需有固定公网 IP、域名 DNS 记录、Docker Compose、chrony 或 systemd-timesyncd。路由器/云防火墙只开放 TCP `8444`（Gateway HTTPS）和 `8883`（MQTT TLS）；本 Compose 不发布明文 MQTT `1883`，也不映射公网快速配置页 `18080`。
 
