@@ -1,0 +1,59 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.22
+    restart: unless-stopped
+    # 直接以非 root 用户启动，避免官方入口脚本尝试改写只读配置挂载。
+    user: "1883:1883"
+    entrypoint: ["/usr/sbin/mosquitto"]
+    command: ["-c", "/mosquitto/config/mosquitto.conf"]
+    ports:
+      - "${MQTT_BIND_HOST:-0.0.0.0}:${MQTT_EXTERNAL_PORT:-8883}:8883"
+    volumes:
+      - ./remote/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./remote/acl:/mosquitto/config/acl:ro
+      - ./remote/passwords:/mosquitto/config/passwords:ro
+      - ./remote/tls:/run/mosquitto/tls:ro
+      - ./data/remote-mosquitto:/mosquitto/data
+      - ./logs/remote-mosquitto:/mosquitto/log
+    networks: [mimivent-remote]
+
+  gateway:
+    image: ${GATEWAY_IMAGE:-mimivent-gateway:0.2.0-p3-dev}
+    build:
+      context: .
+    restart: unless-stopped
+    user: "${GATEWAY_UID:-1000}:${GATEWAY_GID:-1000}"
+    depends_on:
+      - mosquitto
+    environment:
+      PORT: "8444"
+      HTTP_SETUP_PORT: "18080"
+      APP_SETUP_TYPE: remote
+      APP_SETUP_PAGE_ENABLED: "false"
+      APP_SETUP_HOST: ${GATEWAY_PUBLIC_HOST:?set GATEWAY_PUBLIC_HOST in .env.remote}
+      MQTT_EXTERNAL_HOST: ${MQTT_PUBLIC_HOST:?set MQTT_PUBLIC_HOST in .env.remote}
+      MQTT_EXTERNAL_PORT: ${MQTT_EXTERNAL_PORT:-8883}
+      MQTT_URL: mqtts://mosquitto:8883
+      MQTT_TLS_CA_FILE: /run/mqtt-ca/ca.pem
+      MQTT_TLS_SERVER_NAME: ${MQTT_PUBLIC_HOST:?set MQTT_PUBLIC_HOST in .env.remote}
+      MQTT_USERNAME: ${MQTT_USERNAME:?set MQTT_USERNAME in .env.remote}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?set MQTT_PASSWORD in .env.remote}
+      TLS_CERT_FILE: /run/tls/cert.pem
+      TLS_KEY_FILE: /run/tls/key.pem
+      GATEWAY_DATA_DIR: /app/data
+      ACK_TIMEOUT_MS: "6000"
+      TIME_SYNC_HEALTH_FILE: /run/mimivent/time-health.json
+    ports:
+      - "${GATEWAY_BIND_HOST:-0.0.0.0}:${GATEWAY_HTTPS_PORT:-8444}:8444"
+    volumes:
+      - ./tls:/run/tls:ro
+      - ${MQTT_CA_FILE:-./remote/tls/ca.pem}:/run/mqtt-ca/ca.pem:ro
+      - ./server.mjs:/app/server.mjs:ro
+      - ./auth_store.mjs:/app/auth_store.mjs:ro
+      - ./reset_control_guard.mjs:/app/reset_control_guard.mjs:ro
+      - ./data/remote-gateway:/app/data
+      - ${HOST_TIME_SYNC_HEALTH_DIR:-./data/time-health}:/run/mimivent:ro
+    networks: [mimivent-remote]
+
+networks:
+  mimivent-remote:

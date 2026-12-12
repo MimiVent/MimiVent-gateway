@@ -1,6 +1,11 @@
 .env
+.env.remote
 tls/
 data/
 logs/
 mosquitto/passwords
+remote/passwords
+mimivent-remote-setup-test.png
+remote/tls/*
+!remote/tls/.gitkeep
 node_modules/

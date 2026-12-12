@@ -1,5 +1,25 @@
 # 更新记录
 
+## MimiVent Gateway v0.2.1
+
+- 改进凭据迁移、设备重置与在途控制的处理。设备离线通知到达时，及时结束该设备正在等待的只读查询。
+- 新增重置完成回执，供 App 在网关重启或成功响应丢失后安全核对。
+- 支持独立 Remote MQTT TLS 部署；WiFi/路由器断网恢复未验收。
+
+## P3 Remote 开发验收收尾（2026-12-02，未发布）
+
+- Remote 实机链路复核：设备经 MQTT TLS 恢复在线，控制和 OTA 后统计查询通过；Broker 重启两轮后分别约 15 秒、5 秒恢复。并发控制按预期一条返回 200、另一条返回 409 `DEVICE_CONTROL_BUSY`，拒绝项未发布到设备。
+- Gateway 集成与配置测试 20/20 通过；远程部署继续使用独立 Compose，不改变 NAS 部署配置。
+- WiFi/路由器断网恢复未验收；Remote 仍是开发验证结果，未作为正式 Gateway 发布，跨类型 OTA 属于 P4。
+
+## Remote 独立部署开发验证（2026-11-25，未发布）
+
+- 新增独立 `compose.remote.yaml`：MQTT TLS Broker 与 Remote Gateway 分开部署，无明文 MQTT 公网端口、无 NAS Broker 依赖；保留 NAS Compose 原有路径。
+- Gateway 支持 MQTT TLS 根 CA/服务器名验证、远程二维码配置串，并允许关闭公开配置页。
+- 增加 Remote Docker 模拟：TLS 设备连接、状态读取、两阶段控制 ACK、统计查询及配置页关闭均通过；Gateway 集成测试 17 项、配置 URI 测试 2 项通过。
+- Mosquitto 密码文件及 ACL 部署权限收紧。Remote 尚未完成真实 ESP32-C3 压力验收，不可作为正式远程服务发布。
+- 2026-12-01 复核：本机测试证书过期后增加可重复生成脚本；续期并重启隔离 Docker 验证栈后，TLS、状态、控制、查询和关闭配置页冒烟测试通过。
+
 ## MimiVent NAS Gateway v0.2.0（2026-11-21）
 
 - 数据库 schema v2：新增 `devices`、`phone_credentials`、`setup_sessions`；迁移使用 `CREATE TABLE IF NOT EXISTS`，可重复执行。

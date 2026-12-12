@@ -1,10 +1,13 @@
 {
   "name": "mimivent-nas-gateway",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "scripts": {
-    "test:integration": "node --test test/query.integration.test.mjs"
+    "test:integration": "node --test test/query.integration.test.mjs",
+    "test:setup": "node --test test/setup_config.test.mjs",
+    "setup:qr": "node scripts/generate-app-setup-qr.mjs",
+    "test:remote-docker": "node scripts/remote-docker-smoke.mjs"
   },
   "engines": {
     "node": ">=22.22.2 <23"

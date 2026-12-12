@@ -8,10 +8,14 @@ import { certificateFingerprint, createSetupArtifacts, renderSetupPage } from '.
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { AuthorizationStore } from './auth_store.mjs';
+import { resolveControlDuringReset } from './reset_control_guard.mjs';
 
 const config = readConfig();
 const setupArtifacts = await createSetupArtifacts({
-  host: config.nasIp,
+  host: config.setupHost,
+  mqttHost: config.mqttExternalHost,
+  setupType: config.setupType,
+  mqttTls: config.mqttTls,
   gatewayPort: config.port,
   certificatePin: certificateFingerprint(config.tlsCertFile),
   mqttPort: config.mqttExternalPort,
@@ -20,6 +24,9 @@ const setupArtifacts = await createSetupArtifacts({
 });
 const setupPage = renderSetupPage(setupArtifacts);
 function writeSetupPage(response, method = 'GET') {
+  if (!config.setupPageEnabled) {
+    return writeJson(response, 404, {error: 'SETUP_PAGE_DISABLED'});
+  }
   response.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -91,13 +98,16 @@ const stateSnapshotPrune = database.prepare(`
 `);
 // P2 单服务授权与手机凭据：存储层由 AuthorizationStore 统一负责（凭据文件 0600）。
 const authorization = new AuthorizationStore(database, config.dataDir);
+authorization.recoverInterruptedResets();
+const resettingDevices = new Set();
+const resettingUncertainRequests = new Map();
 let mqttClient;
 let mqttReady = false;
 let mqttTimeReady = false;
 let stopping = false;
 let reconnectTimer;
 function createMqttClient() {
-return mqtt.connect(config.mqttUrl, {
+const options = {
   username: config.mqttUsername,
   password: config.mqttPassword,
   clientId: `mimivent-gateway-${crypto.randomBytes(6).toString('hex')}`,
@@ -106,7 +116,11 @@ return mqtt.connect(config.mqttUrl, {
   reconnectPeriod: 0,
   keepalive: 30,
   protocolVersion: 4,
-});
+  rejectUnauthorized: true,
+};
+if (config.mqttTlsCaFile) options.ca = fs.readFileSync(config.mqttTlsCaFile);
+if (config.mqttTls) options.servername = config.mqttTlsServerName || new URL(config.mqttUrl).hostname;
+return mqtt.connect(config.mqttUrl, options);
 }
 
 const pending = new Map();
@@ -151,7 +165,9 @@ function readConfig() {
   // 设备在跑统计查询或处理上一条命令时会变慢；2.5 秒的旧默认值会导致
   // DEVICE_ACK_TIMEOUT，App 侧表现为控制失败并回滚，观感是 UI 闪烁。
   const ackTimeoutMs = Number(process.env.ACK_TIMEOUT_MS ?? '6000');
-  const mqttExternalPort = Number(process.env.MQTT_EXTERNAL_PORT ?? '1883');
+  const setupType = process.env.APP_SETUP_TYPE?.trim() || 'nas';
+  const setupPageEnabled = process.env.APP_SETUP_PAGE_ENABLED !== 'false';
+  const mqttExternalPort = Number(process.env.MQTT_EXTERNAL_PORT ?? (setupType === 'remote' ? '8883' : '1883'));
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('PORT must be an integer between 1 and 65535');
   }
@@ -165,11 +181,28 @@ function readConfig() {
     throw new Error('MQTT_EXTERNAL_PORT must be an integer between 1 and 65535');
   }
   const mqttUrl = required('MQTT_URL');
-  if (!/^mqtt:\/\//.test(mqttUrl)) throw new Error('MQTT_URL must use mqtt:// on the LAN');
+  const parsedMqttUrl = new URL(mqttUrl);
+  if (!['mqtt:', 'mqtts:'].includes(parsedMqttUrl.protocol)) {
+    throw new Error('MQTT_URL must use mqtt:// or mqtts://');
+  }
+  const mqttTls = parsedMqttUrl.protocol === 'mqtts:';
+  if (setupType !== 'nas' && setupType !== 'remote') throw new Error('APP_SETUP_TYPE must be nas or remote');
+  if (setupType === 'remote' && !mqttTls) throw new Error('Remote Gateway requires mqtts:// for its Broker');
+  if (setupType === 'nas' && mqttTls) throw new Error('NAS Gateway must keep mqtt:// for its local Broker');
+  const setupHost = process.env.APP_SETUP_HOST?.trim() || process.env.NAS_IP?.trim() || parsedMqttUrl.hostname;
+  const mqttExternalHost = process.env.MQTT_EXTERNAL_HOST?.trim() || setupHost;
+  const mqttTlsCaFile = process.env.MQTT_TLS_CA_FILE?.trim() || '';
+  const mqttTlsServerName = process.env.MQTT_TLS_SERVER_NAME?.trim() || '';
   return {
     port,
     httpSetupPort,
-    nasIp: required('NAS_IP'),
+    setupHost,
+    setupType,
+    setupPageEnabled,
+    mqttExternalHost,
+    mqttTls,
+    mqttTlsCaFile,
+    mqttTlsServerName,
     mqttExternalPort,
     ackTimeoutMs,
     mqttUrl,
@@ -513,7 +546,8 @@ function readJson(request) {
 }
 
 function validateControl(request, deviceId, body) {
-  if (!appAccess(request, deviceId)) throw Object.assign(new Error('AUTH_REQUIRED'), { status: 401 });
+  const normDeviceId = deviceId.toLowerCase();
+  if (!appAccess(request, normDeviceId)) throw Object.assign(new Error('AUTH_REQUIRED'), { status: 401 });
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
       body.version !== 1 ||
       typeof body.requestId !== 'string' ||
@@ -523,13 +557,13 @@ function validateControl(request, deviceId, body) {
       Buffer.byteLength(body.body, 'utf8') > 256) {
     throw Object.assign(new Error('INVALID_CONTROL_REQUEST'), { status: 400 });
   }
-  const service = authorization.readServiceCredential(deviceId);
+  const service = authorization.readServiceCredential(normDeviceId);
   if (!service) throw Object.assign(new Error('DEVICE_NOT_PROVISIONED'), { status: 404 });
   return {
-    deviceId,
+    deviceId: normDeviceId,
     tokenId: service.tokenId,
     token: service.token,
-    requestId: body.requestId,
+    requestId: body.requestId.toLowerCase(),
     path: body.path,
     body: body.body,
   };
@@ -541,26 +575,70 @@ function cleanCompleted(now = Date.now()) {
   while (completed.size > maxCompleted) {
     completed.delete(completed.keys().next().value);
   }
+  for (const [key, value] of resettingUncertainRequests) {
+    if (!resettingDevices.has(value.deviceId) && now - value.recordedAt > completedTtlMs) {
+      resettingUncertainRequests.delete(key);
+    }
+  }
+  while (resettingUncertainRequests.size > maxCompleted) {
+    resettingUncertainRequests.delete(resettingUncertainRequests.keys().next().value);
+  }
 }
 
 function publishAndWait(command) {
   const key = requestKey(command.deviceId, command.tokenId, command.requestId);
   const digest = fingerprint(command);
   cleanCompleted();
+  if (resettingDevices.has(command.deviceId)) {
+    const guard = resolveControlDuringReset({
+      key,
+      digest,
+      completed,
+      pending,
+      interruptedUncertain: resettingUncertainRequests,
+    });
+    if (guard.status === 200) return Promise.resolve(guard.body);
+    return Promise.reject(Object.assign(new Error(guard.body.error), {
+      status: guard.status,
+      commandPublished: guard.body.commandPublished,
+    }));
+  }
   const old = completed.get(key);
   if (old) {
     if (old.digest !== digest) {
       console.warn(`[gw] control conflict device=${command.deviceId} requestId=${command.requestId} phase=completed`);
-      return Promise.reject(Object.assign(new Error('REQUEST_ID_CONFLICT'), { status: 409 }));
+      return Promise.reject(Object.assign(new Error('REQUEST_ID_CONFLICT'), {
+        status: 409,
+        commandPublished: true,
+      }));
     }
     console.info(`[gw] control replay device=${command.deviceId} requestId=${command.requestId} status=${old.response.httpStatus}`);
     return Promise.resolve(old.response);
+  }
+  const interrupted = resettingUncertainRequests.get(key);
+  if (interrupted) {
+    if (interrupted.digest !== digest) {
+      console.warn(`[gw] control conflict device=${command.deviceId} requestId=${command.requestId} phase=reset_failed_uncertain`);
+      return Promise.reject(Object.assign(new Error('REQUEST_ID_CONFLICT'), {
+        status: 409,
+        commandPublished: true,
+      }));
+    }
+    console.warn(`[gw] control interrupted-uncertain device=${command.deviceId} requestId=${command.requestId}`);
+    return Promise.reject(Object.assign(new Error('DEVICE_AUTH_RESET_RESULT_UNKNOWN'), {
+      status: 504,
+      commandPublished: true,
+    }));
   }
   const inFlight = pending.get(key);
   if (inFlight) {
     if (inFlight.digest !== digest) {
       console.warn(`[gw] control conflict device=${command.deviceId} requestId=${command.requestId} phase=inflight`);
-      return Promise.reject(Object.assign(new Error('REQUEST_ID_CONFLICT'), { status: 409 }));
+      // 原请求仍在途（即使当前处于 prepare，也可能紧接着进入 execute）；绝不返回 commandPublished=false 以免客户端误删原 pending。
+      return Promise.reject(Object.assign(new Error('REQUEST_ID_CONFLICT'), {
+        status: 409,
+        commandPublished: true,
+      }));
     }
     console.info(`[gw] control join device=${command.deviceId} requestId=${command.requestId}`);
     return inFlight.promise;
@@ -591,10 +669,10 @@ function publishAndWait(command) {
   const timer = setTimeout(() => {
     const entry = pending.get(key);
     if (entry) {
-      pending.delete(key);
+      const uncertain = entry.phase !== 'prepare';
       entry.reject(Object.assign(new Error('DEVICE_ACK_TIMEOUT'), {
-        status: entry.executing ? 504 : 503,
-        commandPublished: entry.executing,
+        status: uncertain ? 504 : 503,
+        commandPublished: uncertain,
       }));
     }
   }, config.ackTimeoutMs);
@@ -603,7 +681,7 @@ function publishAndWait(command) {
     tokenHash: tokenHash(command.token),
     createdAt: performance.now(),
     command,
-    executing: false,
+    phase: 'prepare',
     deviceId: command.deviceId,
     requestId: command.requestId,
     digest,
@@ -611,6 +689,8 @@ function publishAndWait(command) {
     timer,
     resolve: (response) => {
       clearTimeout(timer);
+      const entry = pending.get(key);
+      if (entry) entry.phase = 'terminal';
       pending.delete(key);
       completed.set(key, { digest, response, completedAt: Date.now(),
         tokenId: command.tokenId, tokenHash: tokenHash(command.token) });
@@ -619,7 +699,9 @@ function publishAndWait(command) {
     },
     reject: (error) => {
       clearTimeout(timer);
-      const phase = pending.get(key)?.executing ? 'execute' : 'prepare';
+      const current = pending.get(key);
+      const phase = current && current.phase !== 'prepare' ? 'execute' : 'prepare';
+      if (current) current.phase = 'terminal';
       pending.delete(key);
       console.warn(`[gw] control result device=${command.deviceId} requestId=${command.requestId} phase=${phase} error=${error.message ?? 'unknown'} httpStatus=${error.status ?? 0} commandPublished=${error.commandPublished ?? 'unknown'}`);
       settle.reject(error);
@@ -644,9 +726,10 @@ function publishAndWait(command) {
     if (!error) return;
     const entry = pending.get(key);
     if (entry === originalEntry) {
+      const uncertain = entry.phase !== 'prepare';
       entry.reject(Object.assign(new Error('MQTT_PUBLISH_UNCONFIRMED'), {
-        status: entry.executing ? 504 : 503,
-        commandPublished: entry.executing,
+        status: uncertain ? 504 : 503,
+        commandPublished: uncertain,
       }));
     }
   });
@@ -678,6 +761,15 @@ function onMqttMessage(messageTopic, payload, packet) {
         receivedMonotonicAt: performance.now(),
         retained: packet.retain === true,
       });
+      // 仅实时离线通知影响进行中的只读查询；重连时的 retained 旧状态
+      // 不能用于推断当前查询是否中断。控制请求继续遵循原来的阶段保护。
+      if (kind === 'availability' && !packet.retain && value === 'offline') {
+        for (const query of [...pendingQueries.values()]) {
+          if (query.deviceId === deviceId) {
+            query.reject(Object.assign(new Error('DEVICE_OFFLINE'), {status: 503}));
+          }
+        }
+      }
       if (kind === 'state') persistStateSnapshot(deviceId, value, receivedAt);
       while (target.size > 32) target.delete(target.keys().next().value);
     }
@@ -781,9 +873,12 @@ function onMqttMessage(messageTopic, payload, packet) {
     return;
   }
   const [, entry] = matching;
-  if (!entry.executing && ack.status === 'applied') return;
+  if (entry.phase === 'prepare' && ack.status === 'applied') return;
   if (!ack.body || typeof ack.body !== 'object' || Array.isArray(ack.body)) {
-    entry.reject(Object.assign(new Error('INVALID_DEVICE_RESPONSE'), { status: 502 }));
+    entry.reject(Object.assign(new Error('INVALID_DEVICE_RESPONSE'), {
+      status: 502,
+      commandPublished: entry.phase !== 'prepare',
+    }));
     return;
   }
   const ackElapsedMs = Math.round(performance.now() - entry.createdAt);
@@ -792,7 +887,7 @@ function onMqttMessage(messageTopic, payload, packet) {
     // 新鲜度以设备收到 prepare 时的 millis() 为准。Gateway 的本地计时
     // 与设备时钟起点不同，不能按 elapsedMs 丢弃 ready；即使往返较慢，
     // 也交给固件的 3 秒 freshness 校验，过期时设备会明确回 COMMAND_EXPIRED。
-    if (entry.executing) return;
+    if (entry.phase !== 'prepare') return;
     if (ack.httpStatus !== 200 ||
         !Number.isInteger(ack.body.issuedAtMs) || ack.body.issuedAtMs < 0 ||
         ack.body.issuedAtMs > 0xffffffff ||
@@ -803,7 +898,7 @@ function onMqttMessage(messageTopic, payload, packet) {
       }));
       return;
     }
-    entry.executing = true;
+    entry.phase = 'execute_delivery_uncertain';
     const {deviceId: ignoredDevice, ...command} = entry.command;
     mqttClient.publish(topic(deviceId, 'command'), JSON.stringify({
       ...command, version: 2, phase: 'execute',
@@ -885,11 +980,12 @@ function startMqtt() {
   mqttClient = client;
   client.on('connect', () => {
     client.subscribe(['mimivent/v1/+/ack', 'mimivent/v1/+/state',
-      'mimivent/v1/+/query-reply', 'mimivent/v1/+/time-request'], { qos: 1 }, (error, grants) => {
+      'mimivent/v1/+/query-reply', 'mimivent/v1/+/time-request',
+      'mimivent/v1/+/availability'], { qos: 1 }, (error, grants) => {
       if (client !== mqttClient || stopping) return;
-      mqttReady = !error && grants?.length === 4 &&
-        grants.slice(0, 3).every((grant) => grant.qos === 1);
-      mqttTimeReady = !error && grants?.length === 4 && grants[3].qos === 1;
+      mqttReady = !error && grants?.length === 5 &&
+        [0, 1, 2, 4].every((index) => grants[index].qos === 1);
+      mqttTimeReady = !error && grants?.length === 5 && grants[3].qos === 1;
       if (!mqttReady) client.end(true);
     });
   });
@@ -900,8 +996,9 @@ function startMqtt() {
     // 销毁旧发件箱，防止重连后补发已经超时的控制。
     client.end(true);
     for (const entry of [...pending.values()]) {
+      const uncertain = entry.phase !== 'prepare';
       entry.reject(Object.assign(new Error('MQTT_CONNECTION_LOST'), {
-        status: entry.executing ? 504 : 503, commandPublished: entry.executing,
+        status: uncertain ? 504 : 503, commandPublished: uncertain,
       }));
     }
     for (const query of [...pendingQueries.values()]) {
@@ -934,35 +1031,47 @@ const server = https.createServer({
       timeSyncReady: mqttTimeReady,
     });
   }
-  const queryRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/requests\/([0-9a-f-]{36})$/.exec(url.pathname);
+  const queryRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/requests\/([0-9a-f-]{36})$/i.exec(url.pathname);
   if (request.method === 'GET' && queryRoute && !url.search && uuidPattern.test(queryRoute[2])) {
-    const result = queryResult(request, queryRoute[1], queryRoute[2]);
+    const targetDevice = queryRoute[1].toLowerCase();
+    if (resettingDevices.has(targetDevice)) {
+      return writeJson(response, 409, {error: 'DEVICE_RESET_IN_PROGRESS'});
+    }
+    const result = queryResult(request, targetDevice, queryRoute[2].toLowerCase());
     return writeJson(response, result.code, result.body);
   }
-  const stateRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/state$/.exec(url.pathname);
+  const stateRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/state$/i.exec(url.pathname);
   if (request.method === 'GET' && stateRoute && !url.search) {
-    const result = readCachedState(request, stateRoute[1]);
+    const targetDevice = stateRoute[1].toLowerCase();
+    if (resettingDevices.has(targetDevice)) {
+      return writeJson(response, 409, {error: 'DEVICE_RESET_IN_PROGRESS'});
+    }
+    const result = readCachedState(request, targetDevice);
     return writeJson(response, result.code, result.body);
   }
-  const readRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/query$/.exec(url.pathname);
+  const readRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/query$/i.exec(url.pathname);
   if (request.method === 'POST' && readRoute && !url.search) {
+    const targetDevice = readRoute[1].toLowerCase();
+    if (resettingDevices.has(targetDevice)) {
+      return writeJson(response, 409, {error: 'DEVICE_RESET_IN_PROGRESS'});
+    }
     if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
       return writeJson(response, 415, {error: 'JSON_REQUIRED'});
     }
     try {
-      const access = validateQueryAccess(request, readRoute[1]);
+      const access = validateQueryAccess(request, targetDevice);
       if (access.code !== 200) return writeJson(response, access.code, {error: access.error});
       const raw = await readJson(request);
       const path = queryPath(raw?.path);
       if (!path) return writeJson(response, 400, {error: 'QUERY_PATH_NOT_ALLOWED'});
-      const result = await queryDevice(readRoute[1], access.tokenId, access.token, path);
+      const result = await queryDevice(targetDevice, access.tokenId, access.token, path);
       if (result.statusCode === 401 && result.body?.error === 'BINDING_INVALID') {
-        console.error(`[gw] service credential rejected by device device=${readRoute[1]} credentialId=${access.tokenId}`);
+        console.error(`[gw] service credential rejected by device device=${targetDevice} credentialId=${access.tokenId}`);
         return writeJson(response, 409, {error: 'SERVICE_CREDENTIAL_MISMATCH'});
       }
       return writeJson(response, 200, {
         schemaVersion: 1,
-        deviceId: readRoute[1],
+        deviceId: targetDevice,
         statusCode: result.statusCode,
         body: result.body,
       });
@@ -973,6 +1082,14 @@ const server = https.createServer({
   }
   // ---- P2 单服务授权：首配会话、手机凭据、邀请 ----
   if (request.method === 'POST' && url.pathname === '/api/v1/setup/windows' && !url.search) {
+    if (config.setupType === 'remote') {
+      const supplied = request.headers['x-mimivent-setup-secret'];
+      const digest = (value) => crypto.createHash('sha256').update(value).digest();
+      if (typeof supplied !== 'string' ||
+          !crypto.timingSafeEqual(digest(supplied), digest(config.mqttPassword))) {
+        return writeJson(response, 403, {error: 'SETUP_SECRET_REQUIRED'});
+      }
+    }
     const window = authorization.openSetupWindow();
     return writeJson(response, 200, window);
   }
@@ -993,9 +1110,9 @@ const server = https.createServer({
       return writeJson(response, status, {error: error.message ?? 'SETUP_SESSION_FAILED'});
     }
   }
-  const setupRoute = /^\/api\/v1\/setup\/sessions\/([0-9a-f-]{36})\/(resume|service|verify|complete|cancel)$/.exec(url.pathname);
+  const setupRoute = /^\/api\/v1\/setup\/sessions\/([0-9a-f-]{36})\/(resume|service|verify|complete|cancel)$/i.exec(url.pathname);
   if (setupRoute && !url.search) {
-    const setupId = setupRoute[1];
+    const setupId = setupRoute[1].toLowerCase();
     const action = setupRoute[2];
     if (!uuidPattern.test(setupId)) return writeJson(response, 400, {error: 'INVALID_SETUP_ID'});
     if (request.method !== 'POST' || !request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
@@ -1062,20 +1179,107 @@ const server = https.createServer({
       return writeJson(response, status, {error: error.message ?? 'SETUP_ACTION_FAILED'});
     }
   }
-  const resetRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/reset$/.exec(url.pathname);
+  const receiptRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/reset-receipts\/([0-9a-f-]{36})$/i.exec(url.pathname);
+  if (receiptRoute && request.method === 'GET' && !url.search) {
+    const deviceId = receiptRoute[1].toLowerCase();
+    const stage = authorization.readResetReceipt(request, deviceId, receiptRoute[2]);
+    if (stage === 'completed') return writeJson(response, 200, {reset: true});
+    if (stage) return writeJson(response, 503, {error: 'RESET_RECOVERY_IN_PROGRESS'});
+    if (!appAccess(request, deviceId)) return writeJson(response, 401, {error: 'AUTH_REQUIRED'});
+    if (authorization.hasResetReceipt(receiptRoute[2])) return writeJson(response, 409, {error: 'RESET_RECEIPT_CONFLICT'});
+    return writeJson(response, 404, {error: 'RESET_RECEIPT_NOT_FOUND'});
+  }
+  const resetRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/reset$/i.exec(url.pathname);
   if (resetRoute && request.method === 'POST' && !url.search) {
-    const deviceId = resetRoute[1];
+    const deviceId = resetRoute[1].toLowerCase();
     const actor = appAccess(request, deviceId);
     if (!actor) return writeJson(response, 401, {error: 'AUTH_REQUIRED'});
-    const done = authorization.resetDevice(deviceId);
-    if (!done) return writeJson(response, 400, {error: 'RESET_FAILED'});
-    console.info(`[gw] device auth reset device=${deviceId} app=${actor.app_instance_id}`);
-    return writeJson(response, 200, {deviceId, reset: true});
+    const requestId = request.headers['x-reset-request-id'];
+    if (requestId !== undefined && (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId))) {
+      return writeJson(response, 400, {error: 'INVALID_RESET_REQUEST_ID'});
+    }
+    if (requestId && authorization.hasResetReceipt(requestId)) return writeJson(response, 409, {error: 'RESET_RECEIPT_CONFLICT'});
+    if (resettingDevices.has(deviceId)) {
+      return writeJson(response, 409, {error: 'RESET_IN_PROGRESS'});
+    }
+    const begun = authorization.beginReset(deviceId);
+    if (!begun) return writeJson(response, 409, {error: 'RESET_IN_PROGRESS'});
+    resettingDevices.add(deviceId);
+    let resetCommitted = false;
+    try {
+      // 阶段 1：阻断后续请求，并按原有阶段立即截断在途控制与查询（不掩盖可能已发出的 execute）。
+      for (const [pKey, entry] of [...pending.entries()]) {
+        if (entry.deviceId !== deviceId) continue;
+        if (entry.phase === 'prepare') {
+          entry.reject(Object.assign(new Error('DEVICE_AUTH_RESET'), {
+            status: 409,
+            commandPublished: false,
+          }));
+        } else {
+          resettingUncertainRequests.set(pKey, {
+            deviceId,
+            digest: entry.digest,
+            recordedAt: Date.now(),
+          });
+          entry.reject(Object.assign(new Error('DEVICE_AUTH_RESET_RESULT_UNKNOWN'), {
+            status: 504,
+            commandPublished: true,
+          }));
+        }
+      }
+      for (const [qKey, query] of [...pendingQueries.entries()]) {
+        if (query.deviceId !== deviceId) continue;
+        pendingQueries.delete(qKey);
+        query.reject(Object.assign(new Error('DEVICE_AUTH_RESET'), {status: 409}));
+      }
+      const queuedForDevice = queryQueues.get(deviceId);
+      if (queuedForDevice) {
+        queryQueues.delete(deviceId);
+        for (const item of queuedForDevice.items) {
+          queuedQueryCount = Math.max(0, queuedQueryCount - 1);
+          item.reject(Object.assign(new Error('DEVICE_AUTH_RESET'), {status: 409}));
+        }
+      }
+
+      // 阶段 2：单一 SQLite 事务清除授权/会话/持久化快照并记录 committed_db。
+      let committed;
+      try {
+        committed = authorization.commitResetDb(deviceId, begun.resetId, Date.now(), requestId ? {...actor, requestId: requestId.toLowerCase()} : null);
+        resetCommitted = true;
+      } catch (error) {
+        authorization.abortReset(begun.resetId);
+        console.error(`[gw] device auth reset DB failed device=${deviceId}: ${error.message ?? error}`);
+        return writeJson(response, 500, {error: 'RESET_FAILED'});
+      }
+
+      // 阶段 3：清理内存态与磁盘凭据文件，标记日志 completed。
+      state.delete(deviceId);
+      availability.delete(deviceId);
+      const prefix = `${deviceId}:`;
+      for (const key of [...completed.keys()]) {
+        if (key.startsWith(prefix)) completed.delete(key);
+      }
+      authorization.finishReset(begun.resetId, committed?.credentialRefs ?? []);
+      console.info(`[gw] device auth reset device=${deviceId} app=${actor.app_instance_id}`);
+      return writeJson(response, 200, {deviceId, reset: true});
+    } finally {
+      const now = Date.now();
+      for (const [uKey, meta] of [...resettingUncertainRequests.entries()]) {
+        if (meta.deviceId !== deviceId) continue;
+        // 只有重置事务真正提交才清除该设备的不确定请求记录；若重置失败回滚，原授权仍在，保留记录防同 ID 重发。
+        if (resetCommitted) {
+          resettingUncertainRequests.delete(uKey);
+        } else {
+          meta.recordedAt = now;
+        }
+      }
+      resettingDevices.delete(deviceId);
+    }
   }
-  const appsRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/apps(?:\/([0-9a-f]{32}))?$/.exec(url.pathname);
+  const appsRoute = /^\/api\/v1\/devices\/([0-9a-f]{32})\/apps(?:\/([0-9a-f]{32}))?$/i.exec(url.pathname);
   if (appsRoute && !url.search) {
-    const deviceId = appsRoute[1];
-    const targetApp = appsRoute[2] ?? '';
+    const deviceId = appsRoute[1].toLowerCase();
+    const targetApp = (appsRoute[2] ?? '').toLowerCase();
     // 管理手机不设唯一管理员角色；所有已加入手机对当前设备拥有相同管理权限。
     const viewer = appAccess(request, deviceId);
     if (!viewer) return writeJson(response, 401, {error: 'AUTH_REQUIRED'});
@@ -1127,11 +1331,11 @@ const server = https.createServer({
       return writeJson(response, status, {error: error.message ?? 'INVITE_REDEEM_FAILED'});
     }
   }
-  const route = /^\/api\/v1\/devices\/([0-9a-f]{32})\/control$/.exec(url.pathname);
+  const route = /^\/api\/v1\/devices\/([0-9a-f]{32})\/control$/i.exec(url.pathname);
   if (request.method !== 'POST' || !route || url.search) {
     return writeJson(response, 404, { error: 'NOT_FOUND' });
   }
-  const deviceId = route[1];
+  const deviceId = route[1].toLowerCase();
   if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
     return writeJson(response, 415, { error: 'JSON_REQUIRED' });
   }
@@ -1140,9 +1344,49 @@ const server = https.createServer({
     const raw = await readJson(request);
     const command = validateControl(request, deviceId, raw);
     requestId = command.requestId;
+    const key = requestKey(deviceId, command.tokenId, requestId);
+    const digest = fingerprint(command);
+    cleanCompleted();
+    if (resettingDevices.has(deviceId)) {
+      const guard = resolveControlDuringReset({
+        key,
+        digest,
+        completed,
+        pending,
+        interruptedUncertain: resettingUncertainRequests,
+      });
+      return writeJson(response, guard.status, guard.body);
+    }
+    const hasRecordedRequest = completed.has(key) || pending.has(key) ||
+        resettingUncertainRequests.has(key);
     const snapshot = state.get(deviceId);
-    const stateAgeMs = snapshot ? Date.now() - snapshot.receivedAt : null;
-    console.info(`[gw] control request device=${deviceId} requestId=${requestId} path=${command.path} stateAgeMs=${stateAgeMs ?? 'missing'} mqttReady=${mqttReady}`);
+    const stateAgeMs = snapshot
+      ? (snapshot.ageKnown === false ? null : Math.max(0, Math.round(performance.now() - snapshot.receivedMonotonicAt)))
+      : null;
+    console.info(`[gw] control request device=${deviceId} requestId=${requestId} path=${command.path} stateAgeMs=${stateAgeMs ?? 'missing'} retained=${snapshot?.retained === true} mqttReady=${mqttReady}`);
+    // 仅对“全新请求”执行快照/离线拦截，不能挡住既有 requestId 的 completed 重放或冲突检查。
+    const offlineThresholdMs = 90 * 1000;
+    if (!hasRecordedRequest && (!snapshot || snapshot.retained === true || stateAgeMs === null)) {
+      console.info(`[gw] control rejected device=${deviceId} requestId=${requestId} reason=DEVICE_STATE_UNCONFIRMED hasSnapshot=${Boolean(snapshot)} retained=${snapshot?.retained === true}`);
+      return writeJson(response, 503, {
+        error: 'DEVICE_STATE_UNCONFIRMED',
+        commandPublished: false,
+        ...(stateAgeMs !== null ? {stateAgeMs} : {}),
+        message: !snapshot
+          ? '尚未收到设备状态，请确认设备在线后再操作'
+          : '当前仅存在重启缓存状态，尚未收到设备实时心跳，请确认设备在线后再操作',
+      });
+    }
+    if (!hasRecordedRequest && stateAgeMs > offlineThresholdMs) {
+      const ageSeconds = Math.round(stateAgeMs / 1000);
+      console.info(`[gw] control rejected device=${deviceId} requestId=${requestId} reason=DEVICE_OFFLINE age=${ageSeconds}s`);
+      return writeJson(response, 503, {
+        error: 'DEVICE_OFFLINE',
+        commandPublished: false,
+        stateAgeMs,
+        message: `设备已离线 ${ageSeconds} 秒，请检查设备电源与网络`,
+      });
+    }
     const result = await publishAndWait(command);
     console.info(`[gw] control http success device=${deviceId} requestId=${requestId} httpStatus=200 deviceStatus=${result.httpStatus}`);
     return writeJson(response, 200, result);
@@ -1151,7 +1395,7 @@ const server = https.createServer({
     console.warn(`[gw] control http failure device=${deviceId} requestId=${requestId} httpStatus=${status} error=${error.message ?? 'REQUEST_FAILED'} commandPublished=${error.commandPublished ?? 'unknown'}`);
     const body = { error: error.message ?? 'REQUEST_FAILED' };
     if (error.commandPublished === false) body.commandPublished = false;
-    if (status === 504) body.commandPublished = true;
+    else if (error.commandPublished === true || status === 504) body.commandPublished = true;
     return writeJson(response, status, body);
   }
 });
@@ -1177,12 +1421,19 @@ server.requestTimeout = 5000;
 server.headersTimeout = 6000;
 server.maxHeadersCount = 32;
 server.listen(config.port, '0.0.0.0', () => {
-  console.info(`MimiVent NAS gateway listening on ${config.port}`);
-  console.info(`首次配置页面：https://${config.nasIp}:${config.port}/`);
-  console.info('请在家庭局域网打开此页面查看、复制或扫码导入配置。');
+  const serviceLabel = config.setupType === 'remote' ? 'Remote' : 'NAS';
+  console.info(`MimiVent ${serviceLabel} gateway listening on ${config.port}`);
+  if (config.setupPageEnabled) {
+    console.info(`首次配置页面：https://${config.setupHost}:${config.port}/`);
+    console.info('请在可信网络打开此页面查看、复制或扫码导入配置。');
+  } else {
+    console.info('首次配置页已禁用；由管理员在本机生成受控配置二维码。');
+  }
 });
 setupRedirectServer.listen(config.httpSetupPort, '0.0.0.0', () => {
-  console.info(`Docker HTTP 配置页：http://${config.nasIp}:${config.httpSetupPort}/`);
+  if (config.setupPageEnabled) {
+    console.info(`Docker HTTP 配置页：http://${config.setupHost}:${config.httpSetupPort}/`);
+  }
 });
 
 function shutdown() {

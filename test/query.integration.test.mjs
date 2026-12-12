@@ -33,6 +33,7 @@ let timeHealthSequence = 1;
 let serializeQueryTest = false;
 let activeDeviceQuery = false;
 let activeDeviceQueryId = null;
+let holdDeviceQuery = false;
 let firstBlockedQuerySeenResolve;
 let firstBlockedQueryRelease;
 let firstBlockedQuerySeen = Promise.resolve();
@@ -205,6 +206,7 @@ before(async () => {
     const command = JSON.parse(bytes);
     if (messageTopic.endsWith('/query')) {
       readQueries.set(command.queryId, (readQueries.get(command.queryId) ?? 0) + 1);
+      if (holdDeviceQuery) return;
       if (serializeQueryTest && activeDeviceQuery) {
         const busyBody = Buffer.from(JSON.stringify({error: 'QUERY_BUSY'}));
         const response = {
@@ -269,7 +271,7 @@ before(async () => {
       JSON.stringify({ version: 2, requestId: command.requestId, status, httpStatus, body }),
       { qos: 1 });
     if (command.phase === 'prepare') {
-      ack('ready', { issuedAtMs: 123, challenge: 'd'.repeat(64) });
+      if (mode !== 'silent_prepare') ack('ready', { issuedAtMs: 123, challenge: 'd'.repeat(64) });
     } else if (mode === 'normal') {
       ack('applied', { ok: true });
     } else if (mode === 'legacy') {
@@ -315,6 +317,16 @@ function publishSnapshot({
       } } }),
     { qos: 1, retain }, (error) => error ? reject(error) : resolve()));
 }
+
+test('无状态快照时拒绝控制并返回 DEVICE_STATE_UNCONFIRMED + commandPublished:false', async () => {
+  // 此时尚未发布该设备任何 MQTT state 快照
+  const id = randomUUID();
+  const res = await request('POST', controlPath, controlBody(id));
+  assert.equal(res.code, 503);
+  assert.equal(res.body.error, 'DEVICE_STATE_UNCONFIRMED');
+  assert.equal(res.body.commandPublished, false);
+  assert.equal(messages.has(id), false);
+});
 
 test('保留旧服务期间 Gateway 可核验已激活候选授权', async () => {
   const opened = await request('POST', '/api/v1/setup/windows', {});
@@ -412,6 +424,39 @@ test('统计/事件只读请求经 MQTT query-reply 往返，不暴露 bearer �
   assert.equal((await request('POST', deviceReadPath,
     {path: '/api/settings/reset'})).code, 400);
   assert.equal(readQueries.size, 1);
+});
+
+test('设备断线时只读查询及时失败，设备恢复后可重新查询', async () => {
+  await publishState(undefined, false);
+  await delay(100);
+  readQueries.clear();
+  holdDeviceQuery = true;
+  const path = '/api/stats?mode=today&limit=4';
+  try {
+    const pending = request('POST', deviceReadPath, {path});
+    for (let i = 0; i < 40 && readQueries.size === 0; i++) await delay(50);
+    assert.equal(readQueries.size, 1, '查询应已到达设备');
+    device.publish(`mimivent/v1/${'1'.repeat(32)}/availability`, 'offline', {qos: 1});
+    const unrelatedResult = await Promise.race([
+      pending.then(() => 'settled'),
+      delay(300).then(() => 'waiting'),
+    ]);
+    assert.equal(unrelatedResult, 'waiting', '其他设备离线不能中断本设备查询');
+    device.publish(`mimivent/v1/${deviceId}/availability`, 'offline', {qos: 1, retain: false});
+    const result = await Promise.race([
+      pending,
+      delay(2500).then(() => { throw new Error('断线后查询未及时结束'); }),
+    ]);
+    assert.equal(result.code, 503);
+    assert.equal(result.body.error, 'DEVICE_OFFLINE');
+    holdDeviceQuery = false;
+    device.publish(`mimivent/v1/${deviceId}/availability`, 'online', {qos: 1, retain: false});
+    const retry = await request('POST', deviceReadPath, {path});
+    assert.equal(retry.code, 200);
+    assert.equal(retry.body.statusCode, 200);
+  } finally {
+    holdDeviceQuery = false;
+  }
 });
 
 test('设备上报的服务凭据与 Gateway 不一致时在 MQTT 查询前明确拒绝', async () => {
@@ -598,6 +643,7 @@ test('等待执行结果可查 pending，超时后不伪造 applied', { timeout:
   const result = await response;
   assert.equal(result.code, 504);
   assert.equal(result.body.commandPublished, true);
+  assert.match(logs, new RegExp(`requestId=${id} phase=execute error=DEVICE_ACK_TIMEOUT`));
   assert.equal((await request('GET', queryPath(id))).code, 404);
   assert.deepEqual(messages.get(id), ['prepare', 'execute']);
 });
@@ -700,4 +746,205 @@ test('Gateway 重启后从 SQLite 恢复最后状态，并将其标记为过期�
   assert.ok(snapshot);
   assert.equal(JSON.parse(snapshot.payload).state.authTokens, undefined);
   db.close();
+});
+
+test('重启保留快照拦截新控制并返回 DEVICE_STATE_UNCONFIRMED + commandPublished:false，同时 REQUEST_ID_CONFLICT 不返回 false', async () => {
+  // 重启 Gateway 使内存 state 仅保留从 SQLite 恢复的 cached_unconfirmed 快照（retained: true）。
+  const prevGateway = gateway;
+  await new Promise((resolve) => {
+    prevGateway.once('exit', resolve);
+    prevGateway.kill('SIGTERM');
+  });
+  gateway = startGateway();
+  await waitForGateway();
+
+  const blockedId = randomUUID();
+  const blocked = await request('POST', controlPath, controlBody(blockedId));
+  assert.equal(blocked.code, 503);
+  assert.equal(blocked.body.error, 'DEVICE_STATE_UNCONFIRMED');
+  assert.equal(blocked.body.commandPublished, false);
+  assert.equal(messages.has(blockedId), false);
+
+  // 发布实时状态后恢复在线。
+  await publishSnapshot({ bootId: '1'.repeat(16), seq: 1, sampledUptimeMs: 20, mode: 'armed' });
+  await delay(100);
+
+  // 在途 pending 阶段遇到同 ID 改正文：绝不能返回 commandPublished: false。
+  mode = 'silent';
+  const conflictId = randomUUID();
+  const inFlight = request('POST', controlPath, controlBody(conflictId));
+  for (let i = 0; i < 100 && !messages.get(conflictId)?.includes('execute'); i++) await delay(10);
+  const conflictInFlight = await request('POST', controlPath, { ...controlBody(conflictId), body: 'mode=off' });
+  assert.equal(conflictInFlight.code, 409);
+  assert.equal(conflictInFlight.body.error, 'REQUEST_ID_CONFLICT');
+  assert.equal(conflictInFlight.body.commandPublished, true);
+
+  await new Promise((resolve, reject) => device.publish(
+    `mimivent/v1/${deviceId}/ack`,
+    JSON.stringify({ version: 2, requestId: conflictId, status: 'applied', httpStatus: 200, body: { ok: true } }),
+    { qos: 1 },
+    (error) => error ? reject(error) : resolve()));
+  const settled = await inFlight;
+  assert.equal(settled.code, 200);
+
+  const conflictCompleted = await request('POST', controlPath, { ...controlBody(conflictId), body: 'mode=off' });
+  assert.equal(conflictCompleted.code, 409);
+  assert.equal(conflictCompleted.body.error, 'REQUEST_ID_CONFLICT');
+  assert.equal(conflictCompleted.body.commandPublished, true);
+  mode = 'normal';
+});
+
+test('三阶段重置按命令所处阶段区分响应并废止未完成配置会话', async () => {
+  // 1) prepare 阶段被重置中断 -> DEVICE_AUTH_RESET + commandPublished: false
+  mode = 'silent_prepare';
+  const prepId = randomUUID();
+  const resetRequestId = randomUUID();
+  const receiptPath = `/api/v1/devices/${deviceId}/reset-receipts/${resetRequestId}`;
+  assert.equal((await request('GET', receiptPath)).code, 404);
+  const prepPromise = request('POST', controlPath, controlBody(prepId));
+  for (let i = 0; i < 100 && !messages.get(prepId)?.includes('prepare'); i++) await delay(10);
+  const resetResp1 = await request('POST', `/api/v1/devices/${deviceId.toUpperCase()}/reset`, {}, {'x-reset-request-id': resetRequestId});
+  assert.equal(resetResp1.code, 200);
+  assert.equal(resetResp1.body.reset, true);
+  const prepSettled = await prepPromise;
+  assert.equal(prepSettled.code, 409);
+  assert.equal(prepSettled.body.error, 'DEVICE_AUTH_RESET');
+  assert.equal(prepSettled.body.commandPublished, false);
+  assert.equal((await request('GET', statePath)).code, 401);
+  // 旧接口不能把 401 解释为成功；新的只读回执可独立确认已提交结果。
+  const lostReceiptRetry = await request('POST', `/api/v1/devices/${deviceId}/reset`, {});
+  assert.equal(lostReceiptRetry.code, 401);
+  assert.deepEqual(await request('GET', receiptPath), {code: 200, body: {reset: true}});
+  assert.equal((await request('GET', receiptPath, undefined, {authorization: `Bearer ${'x'.repeat(43)}`})).code, 401);
+  await new Promise((resolve) => { gateway.once('exit', resolve); gateway.kill('SIGTERM'); });
+  gateway = startGateway();
+  await waitForGateway();
+  assert.deepEqual(await request('GET', receiptPath), {code: 200, body: {reset: true}});
+
+  // 验证未完成 setup_sessions 已被强制标记 failed
+  const db = new DatabaseSync(join(directory, 'gateway.sqlite'));
+  const nonTerminal = db.prepare(
+    "SELECT COUNT(*) AS c FROM setup_sessions WHERE device_id=? AND stage NOT IN ('completed','cancelled','failed')"
+  ).get(deviceId);
+  assert.equal(nonTerminal.c, 0);
+
+  // 重新建立凭据后验证 execute 阶段被重置中断 -> 504 DEVICE_AUTH_RESET_RESULT_UNKNOWN + commandPublished: true
+  const auth2 = new AuthorizationStore(db, directory);
+  const w2 = auth2.openSetupWindow();
+  const s2 = auth2.createSetupSession({ setupId: w2.setupId, setupSecret: w2.setupSecret, appInstanceId: phoneId });
+  assert.ok(auth2.saveServiceCredential({ setupId: s2.setupId, sessionToken: s2.sessionToken, deviceId, tokenId: credentialId, token: serviceToken }));
+  assert.ok(auth2.updateSetupStage({ setupId: s2.setupId, sessionToken: s2.sessionToken, stage: 'device_committed' }));
+  assert.ok(auth2.updateSetupStage({ setupId: s2.setupId, sessionToken: s2.sessionToken, stage: 'verified' }));
+  const c2 = auth2.completeSetup({ setupId: s2.setupId, sessionToken: s2.sessionToken });
+  phoneToken = c2.appToken;
+  db.close();
+
+  await publishSnapshot({ bootId: '1'.repeat(16), seq: 2, sampledUptimeMs: 30, mode: 'armed' });
+  await delay(100);
+  mode = 'silent';
+  const execId = randomUUID();
+  const execPromise = request('POST', controlPath, controlBody(execId));
+  for (let i = 0; i < 100 && !messages.get(execId)?.includes('execute'); i++) await delay(10);
+  const resetResp2 = await request('POST', `/api/v1/devices/${deviceId}/reset`, {});
+  assert.equal(resetResp2.code, 200);
+  const execSettled = await execPromise;
+  assert.equal(execSettled.code, 504);
+  assert.equal(execSettled.body.error, 'DEVICE_AUTH_RESET_RESULT_UNKNOWN');
+  assert.equal(execSettled.body.commandPublished, true);
+
+  // 重建凭据验证：原请求已进入 execute 时，相同编号同正文/不同正文重试与 reset 并发交错，绝不能返回 commandPublished: false
+  const db3 = new DatabaseSync(join(directory, 'gateway.sqlite'));
+  const auth3 = new AuthorizationStore(db3, directory);
+  const w3 = auth3.openSetupWindow();
+  const s3 = auth3.createSetupSession({ setupId: w3.setupId, setupSecret: w3.setupSecret, appInstanceId: phoneId });
+  assert.ok(auth3.saveServiceCredential({ setupId: s3.setupId, sessionToken: s3.sessionToken, deviceId, tokenId: credentialId, token: serviceToken }));
+  assert.ok(auth3.updateSetupStage({ setupId: s3.setupId, sessionToken: s3.sessionToken, stage: 'device_committed' }));
+  assert.ok(auth3.updateSetupStage({ setupId: s3.setupId, sessionToken: s3.sessionToken, stage: 'verified' }));
+  const c3 = auth3.completeSetup({ setupId: s3.setupId, sessionToken: s3.sessionToken });
+  phoneToken = c3.appToken;
+  db3.close();
+
+  await publishSnapshot({ bootId: '1'.repeat(16), seq: 3, sampledUptimeMs: 40, mode: 'armed' });
+  await delay(100);
+  const interleaveId = randomUUID();
+  const primaryExec = request('POST', controlPath, controlBody(interleaveId));
+  for (let i = 0; i < 100 && !messages.get(interleaveId)?.includes('execute'); i++) await delay(10);
+  const [primarySettled, retrySameSettled, retryDiffSettled, resetSettled] = await Promise.all([
+    primaryExec,
+    request('POST', controlPath, controlBody(interleaveId)),
+    request('POST', controlPath, { ...controlBody(interleaveId), body: 'mode=off' }),
+    request('POST', `/api/v1/devices/${deviceId}/reset`, {}),
+  ]);
+  assert.equal(resetSettled.code, 200);
+  assert.equal(primarySettled.code, 504);
+  assert.equal(primarySettled.body.error, 'DEVICE_AUTH_RESET_RESULT_UNKNOWN');
+  assert.equal(primarySettled.body.commandPublished, true);
+  assert.notEqual(retrySameSettled.body.commandPublished, false);
+  assert.notEqual(retryDiffSettled.body.commandPublished, false);
+
+  // 重建凭据并验证：execute 已发出 → 重置 DB 事务失败回滚 → 原授权恢复下同 ID 重试绝不重发命令
+  const db4 = new DatabaseSync(join(directory, 'gateway.sqlite'));
+  const auth4 = new AuthorizationStore(db4, directory);
+  const w4 = auth4.openSetupWindow();
+  const s4 = auth4.createSetupSession({ setupId: w4.setupId, setupSecret: w4.setupSecret, appInstanceId: phoneId });
+  assert.ok(auth4.saveServiceCredential({ setupId: s4.setupId, sessionToken: s4.sessionToken, deviceId, tokenId: credentialId, token: serviceToken }));
+  assert.ok(auth4.updateSetupStage({ setupId: s4.setupId, sessionToken: s4.sessionToken, stage: 'device_committed' }));
+  assert.ok(auth4.updateSetupStage({ setupId: s4.setupId, sessionToken: s4.sessionToken, stage: 'verified' }));
+  const c4 = auth4.completeSetup({ setupId: s4.setupId, sessionToken: s4.sessionToken });
+  phoneToken = c4.appToken;
+
+  await publishSnapshot({ bootId: '1'.repeat(16), seq: 4, sampledUptimeMs: 50, mode: 'armed' });
+  await delay(100);
+  const failResetExecId = randomUUID();
+  const failResetPrimary = request('POST', controlPath, controlBody(failResetExecId));
+  for (let i = 0; i < 100 && !messages.get(failResetExecId)?.includes('execute'); i++) await delay(10);
+
+  // 通过 SQLite TRIGGER 注入 commitResetDb() 事务失败
+  db4.exec(`
+    CREATE TRIGGER test_fail_device_reset
+    BEFORE DELETE ON app_credentials
+    WHEN OLD.device_id = '${deviceId}'
+    BEGIN
+      SELECT RAISE(ABORT, 'INJECTED_RESET_DB_FAILURE');
+    END;
+  `);
+  const failedResetResp = await request('POST', `/api/v1/devices/${deviceId}/reset`, {});
+  assert.equal(failedResetResp.code, 500);
+  assert.equal(failedResetResp.body.error, 'RESET_FAILED');
+  db4.exec('DROP TRIGGER IF EXISTS test_fail_device_reset');
+  db4.close();
+
+  const failedPrimarySettled = await failResetPrimary;
+  assert.equal(failedPrimarySettled.code, 504);
+  assert.equal(failedPrimarySettled.body.error, 'DEVICE_AUTH_RESET_RESULT_UNKNOWN');
+  assert.equal(failedPrimarySettled.body.commandPublished, true);
+
+  // 事务失败回滚后原手机仍可访问，但同一 requestId 同正文/改正文重试不得重发 prepare/execute
+  const retryAfterFailedSame = await request('POST', controlPath, controlBody(failResetExecId));
+  assert.equal(retryAfterFailedSame.code, 504);
+  assert.equal(retryAfterFailedSame.body.error, 'DEVICE_AUTH_RESET_RESULT_UNKNOWN');
+  assert.equal(retryAfterFailedSame.body.commandPublished, true);
+
+  const retryAfterFailedConflict = await request('POST', controlPath, { ...controlBody(failResetExecId), body: 'mode=off' });
+  assert.equal(retryAfterFailedConflict.code, 409);
+  assert.equal(retryAfterFailedConflict.body.error, 'REQUEST_ID_CONFLICT');
+  assert.equal(retryAfterFailedConflict.body.commandPublished, true);
+  assert.deepEqual(messages.get(failResetExecId), ['prepare', 'execute']);
+
+  // 重置失败后若 Gateway 发生重启：内存 resettingUncertainRequests 消失，原授权恢复且查询该 requestId 返回 404 UNKNOWN（不伪造 commandPublished: false），App 端按 unknown 继续保留 pending 兜底。
+  const prevGwBeforeRestart = gateway;
+  await new Promise((resolve) => {
+    prevGwBeforeRestart.once('exit', resolve);
+    prevGwBeforeRestart.kill('SIGTERM');
+  });
+  gateway = startGateway();
+  await waitForGateway();
+  const stateAfterFailedRestart = await request('GET', statePath);
+  assert.equal(stateAfterFailedRestart.code, 200);
+  const queryAfterFailedRestart = await request('GET', `/api/v1/devices/${deviceId}/requests/${failResetExecId}`);
+  assert.equal(queryAfterFailedRestart.code, 404);
+  assert.equal(queryAfterFailedRestart.body.error, 'UNKNOWN');
+  assert.equal(queryAfterFailedRestart.body.commandPublished, undefined);
+
+  mode = 'normal';
 });

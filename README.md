@@ -1,10 +1,14 @@
 # MimiVent NAS 网关
 
-本次拟发布版本：Gateway `v0.2.0`，配套 App `v0.7.1+12`、NAS 固件 `v0.7.1`。版本从上次正式 Gateway `v0.1.0` 递增，不沿用开发测试状态。Remote TLS 尚未实现；本 Gateway 仅供可信家庭局域网部署。变更见 [CHANGELOG.md](CHANGELOG.md)。
+> 当前 NAS Gateway 为 `v0.2.1`，配套 App `v0.7.2+13` 和 NAS 固件 `v0.7.2`。
+
+NAS Gateway 供可信家庭局域网部署。Remote Gateway/TLS 已验证 ESP32-C3 控制、统计、Broker 重启恢复与 BLE OTA 后 MQTT 恢复；WiFi/路由器断网恢复未验收，跨类型 OTA 暂不支持。变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 局域网内的 HTTPS 控制 API 与 Mosquitto MQTT Broker。设备只保存一个 NAS 服务凭据；Gateway 保存该凭据并代理 MQTT 控制。每部手机使用 Gateway 单独签发的访问凭据，由 Gateway 管理成员权限；设备继续验证服务凭据、请求去重和控制租约。
 
-本版本必须搭配 NAS 固件 `v0.7.1` 和 App `v0.7.1+12`。首次配置由 App 经 BLE 为设备建立服务凭据，再由 Gateway 核验设备状态并签发手机访问凭据。控制仍使用设备预检与执行两阶段协议；设备使用自身计时拒绝过期请求，不依赖联网校时。App 对结果未知的控制保留原请求，后续点击只查询；核对设备实际状态后，可在 App 中结束上次结果确认。
+本版验收使用 NAS 固件 `v0.7.2` 和 App `v0.7.2+13`。首次配置由 App 经 BLE 为设备建立服务凭据，再由 Gateway 核验设备状态并签发手机访问凭据。控制仍使用设备预检与执行两阶段协议；设备使用自身计时拒绝过期请求，不依赖联网校时。App 对结果未知的控制保留原请求，后续点击只查询；核对设备实际状态后，可在 App 中结束上次结果确认。
+
+> **远程部署状态**：仓库另含 `compose.remote.yaml` 与 Remote URI 支持，供独立公网 Gateway/MQTT TLS 部署。ESP32-C3 开发验收已通过控制、统计、Broker 重启恢复和 BLE OTA 后 MQTT 恢复；WiFi/路由器断网恢复尚未验收。NAS Compose 与 NAS `mqtt://` 部署保持原样。
 
 ## NAS Docker 部署
 
@@ -181,11 +185,11 @@ python3 time_health_provider.py data/time-health/time-health.json --watch --inte
 
 ### 下载 Gateway 镜像或自行构建
 
-GitHub Release 附带 `mimivent-gateway-0.2.0-linux-amd64.tar.gz`，对应飞牛等 x86-64 NAS，镜像标签是 `mimivent-gateway:0.2.0`。在电脑下载后传到 NAS，再加载镜像：
+正式发布包将附带 `mimivent-gateway-0.2.1-linux-amd64.tar.gz`，对应飞牛等 x86-64 NAS，镜像标签是 `mimivent-gateway:0.2.1`。在电脑下载后传到 NAS，再加载镜像：
 
 ```sh
-scp mimivent-gateway-0.2.0-linux-amd64.tar.gz admin@NAS_IP:/tmp/
-ssh admin@NAS_IP 'gzip -dc /tmp/mimivent-gateway-0.2.0-linux-amd64.tar.gz | sudo docker load'
+scp mimivent-gateway-0.2.1-linux-amd64.tar.gz admin@NAS_IP:/tmp/
+ssh admin@NAS_IP 'gzip -dc /tmp/mimivent-gateway-0.2.1-linux-amd64.tar.gz | sudo docker load'
 cd /vol1/1000/docker/mimivent
 sudo docker compose -f compose.yaml up -d gateway
 sudo docker compose -f compose.yaml ps
@@ -200,15 +204,15 @@ sudo docker compose -f compose.yaml ps
 在可拉取 Node 基础镜像的电脑上：
 
 ```sh
-docker buildx build --platform linux/amd64 --load -t mimivent-gateway:0.2.0 .
-docker save -o /tmp/mimivent-gateway-0.2.0-linux-amd64.tar mimivent-gateway:0.2.0
-scp /tmp/mimivent-gateway-0.2.0-linux-amd64.tar admin@NAS_IP:/tmp/
+docker buildx build --platform linux/amd64 --load -t mimivent-gateway:0.2.1 .
+docker save -o /tmp/mimivent-gateway-0.2.1-linux-amd64.tar mimivent-gateway:0.2.1
+scp /tmp/mimivent-gateway-0.2.1-linux-amd64.tar admin@NAS_IP:/tmp/
 ```
 
 再在 NAS 上：
 
 ```sh
-sudo docker load -i /tmp/mimivent-gateway-0.2.0-linux-amd64.tar
+sudo docker load -i /tmp/mimivent-gateway-0.2.1-linux-amd64.tar
 cd /vol1/1000/docker/mimivent
 sudo docker compose -f compose.yaml up -d gateway
 sudo docker compose -f compose.yaml ps
@@ -233,3 +237,93 @@ docker compose down
 ```
 
 `docker compose down` 不会删除 MQTT 持久化数据。证书、`.env`、Mosquitto 密码文件及 `data/` 应纳入 NAS 自己的备份，但不要提交版本库。
+
+## Remote Gateway 与 MQTT TLS（P3 开发验证）
+
+此部署面向有公网 Linux 主机和域名的用户，与 NAS 部署独立运行。Remote 设备直接连公网 MQTT TLS；不需要 NAS、不包含 NAS Broker 回退。普通手机通过 HTTPS Gateway 访问，BLE 仍是设备本地兜底。Remote 已完成当前 P3 开发验收范围内的 C3 实机控制、统计、Broker 重启恢复和 BLE OTA 后恢复；WiFi/路由器断网恢复及跨类型 OTA 尚未验收。
+
+公网主机需有固定公网 IP、域名 DNS 记录、Docker Compose、chrony 或 systemd-timesyncd。路由器/云防火墙只开放 TCP `8444`（Gateway HTTPS）和 `8883`（MQTT TLS）；本 Compose 不发布明文 MQTT `1883`，也不映射公网快速配置页 `18080`。
+
+### 1. 生成 Remote 部署配置
+
+```sh
+cp .env.remote.example .env.remote
+mkdir -p remote/tls data/remote-mosquitto data/remote-gateway data/time-health logs/remote-mosquitto
+```
+
+编辑 `.env.remote`：`GATEWAY_PUBLIC_HOST` 与 `MQTT_PUBLIC_HOST` 分别指向 Gateway 和 Broker 域名；MQTT 公网域名必须与 Broker TLS 证书的 SAN 相同。`MQTT_USERNAME` 当前应保持为 ACL 里的 `mimivent`，密码至少 24 个随机字符。`GATEWAY_UID/GID` 使用运行容器的 Linux 账号 UID/GID。
+
+将 Gateway HTTPS 的证书和私钥放在 `tls/cert.pem`、`tls/key.pem`。将 MQTT Broker 的完整链放在 `remote/tls/server.pem`、私钥放在 `remote/tls/server-key.pem`。设备使用 ESP32 Arduino core 证书束验证公网根 CA 和域名；Gateway 容器则通过 `MQTT_CA_FILE` 指定 Broker 根 CA PEM。使用公有 CA 时，CA 文件只放根 CA 证书；本地模拟可运行 `scripts/generate-local-mqtt-certs.sh` 生成 `mqtt.p3.test` 的测试 CA 和 825 天有效期证书。不要把私钥、密码、测试 CA 或 `.env.remote` 提交 Git。
+
+若已有 Let’s Encrypt：
+
+```sh
+cp /etc/letsencrypt/live/mqtt.example.net/fullchain.pem remote/tls/server.pem
+cp /etc/letsencrypt/live/mqtt.example.net/privkey.pem remote/tls/server-key.pem
+cp /etc/ssl/certs/ISRG_Root_X1.pem remote/tls/ca.pem
+cp /etc/letsencrypt/live/gateway.example.net/fullchain.pem tls/cert.pem
+cp /etc/letsencrypt/live/gateway.example.net/privkey.pem tls/key.pem
+chmod 600 remote/tls/server-key.pem tls/key.pem .env.remote
+```
+
+按实际 CA 发行者选择 Broker 根证书，不要盲目使用上面的 ISRG 示例路径。Gateway HTTPS 证书可用任何 App 能通过配置指纹固定的证书。
+
+### 2. 创建 MQTT 账号和时间健康文件
+
+```sh
+docker run --rm -it \
+  -v "$PWD/remote:/mosquitto/config" eclipse-mosquitto:2.0.22 \
+  mosquitto_passwd -c /mosquitto/config/passwords mimivent
+sudo chown 1883:1883 remote/passwords remote/acl
+chmod 600 remote/passwords
+chmod 640 remote/acl
+chmod 644 remote/tls/ca.pem
+```
+
+`.env.remote` 与 `remote/passwords` 中的 MQTT 密码必须一致。仅首次创建时使用 `-c`，后续改密码不要重建现有文件。
+
+Gateway 只在系统时钟健康时向设备答复校时。先确认 Linux 主机 NTP 已同步，再启动现有提供器：
+
+```sh
+python3 time_health_provider.py ./data/time-health/time-health.json --watch --interval-seconds 10
+```
+
+可将仓库的 `systemd/mimivent-time-health.service` 改成 Remote 项目路径后安装为系统服务。没有有效健康文件时，设备仍可用 BLE 配置，但 MQTT TLS 不会跳过证书验证；Gateway 时间接口将报告 unavailable。
+
+### 3. 校验并启动独立 Remote Compose
+
+```sh
+docker compose --env-file .env.remote -f compose.remote.yaml config -q
+docker compose --env-file .env.remote -f compose.remote.yaml up -d --build
+docker compose --env-file .env.remote -f compose.remote.yaml ps
+docker compose --env-file .env.remote -f compose.remote.yaml logs --tail=100 gateway mosquitto
+```
+
+`docker compose ps` 中 `gateway` 和 `mosquitto` 两个服务均应为运行状态，Gateway 日志无证书或账号错误。`GET /healthz` 的 `mqttConnected` 应为 `true`。Remote Gateway 的公开 `/` 与 `/setup` 会返回 `SETUP_PAGE_DISABLED`，避免把带 MQTT 凭据的二维码页面暴露到公网。
+
+### 4. 本机生成 App 首配二维码
+
+在 Remote 项目管理员的 SSH 终端运行。配置码内的 MQTT 密码同时用于保护远程首配窗口，App 扫码后通过固定证书指纹的 HTTPS 提交该密码：
+
+```sh
+docker compose --env-file .env.remote -f compose.remote.yaml exec gateway npm run setup:qr
+docker compose --env-file .env.remote -f compose.remote.yaml cp gateway:/app/data/setup/mimivent-setup.png ./mimivent-remote-setup.png
+```
+
+把图片安全地传到管理员手机，在 App 的“设备网络与网关控制”页面选择图片导入。二维码内含 MQTT 用户名和密码；导入后删除图片，不要发群聊或公开托管。首配需在 BLE 管理通道下完成；App 会把 `mimivent://remote` 中的 Gateway 地址和 MQTT Broker 地址分别保存，并通过 BLE 配置 Remote 固件。
+
+只有 `MIMIVENT_TRANSPORT_TARGET=REMOTE` 固件会使用 `mqtts://` 和 ESP32 系统证书束。它要求 Broker 使用可验证的公开域名证书；不接受裸公网 IP、自签叶证书或 NAS 私网地址。设备通过 Wi-Fi 联网后异步请求 NTP，时间达到证书校验范围前不启动 TLS；连不上 NTP 时状态会保持未连接，BLE 不受影响。
+
+### 5. Docker 端到端模拟
+
+当前开发验证支持自签测试 CA 与模拟设备：
+
+```sh
+npm run test:setup
+npm run test:integration
+docker compose --env-file .env.remote -f compose.remote.yaml exec gateway npm run test:remote-docker
+```
+
+测试 CA 过期或被替换后，重新运行 `scripts/generate-local-mqtt-certs.sh`，再重启本机模拟 Compose 中的 `mosquitto` 和 `gateway` 容器，然后重跑冒烟测试。
+
+最后一条会用 MQTT TLS 模拟设备发布状态、响应控制两阶段 ACK 和统计查询，并确认公网 `/setup` 已关闭。它只验证 Docker/Gateway/MQTT TLS 与协议联通，不模拟 ESP32-C3 TLS 堆、BLE 共存、实际 OTA 或 Wi-Fi/NTP 射频行为；实机验收结果与尚未覆盖的场景见本节开头和 CHANGELOG。
