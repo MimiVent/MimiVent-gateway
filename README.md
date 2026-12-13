@@ -14,7 +14,7 @@ NAS Gateway 供可信家庭局域网部署。Remote Gateway/TLS 已验证 ESP32-
 
 ## 部署工具（开发版）
 
-[部署与恢复手册](OPERATIONS.md) 涵盖 NAS 初始化、两种环境的配置预检与健康诊断、冷备和隔离恢复。升级只生成候选目录。现有部署先执行 `python3 scripts/ops.py nas check` 或 `python3 scripts/ops.py remote check`。脚本尚需在真实 Linux Docker 主机完成首装和切换验收。
+[部署与恢复手册](OPERATIONS.md) 涵盖 NAS 初始化、两种环境的配置预检与健康诊断、冷备和隔离恢复。使用 `verify` 可离线校验备份。只有显式使用 `backup --restart` 才会在冷备期间停启原容器。升级只生成候选目录。现有部署先执行 `python3 scripts/ops.py nas check` 或 `python3 scripts/ops.py remote check`。脚本尚需在真实 Linux Docker 主机完成首装和切换验收。
 
 ## NAS Docker 部署
 

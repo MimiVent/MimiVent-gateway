@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """MimiVent 单机 Compose 部署。凭据只交给 Compose，不回显配置或原始日志。"""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import http.client
 import ipaddress
@@ -37,14 +38,52 @@ def digest(path):
     return h.hexdigest()
 
 
-def inventory(root):
+def inventory(root, state=None):
     files = {}
     for path in sorted(root.rglob('*')):
         require(not path.is_symlink(), '目录包含软链接，请先处理为独立文件')
         if not path.is_dir():
             require(path.is_file(), '不支持特殊文件')
-            files[str(path.relative_to(root))] = digest(path)
+            name = str(path.relative_to(root))
+            files[name] = state[name]['sha256'] if state and name in state else digest(path)
     return files
+
+
+def state_inventory(root, names):
+    # 空目录、属主和权限也影响容器能否打开数据库及证书。
+    entries = {}
+    for name in names:
+        path = root / name
+        require(path.resolve() == path, '运行数据含软链接')
+        for item in (path, *sorted(path.rglob('*'))):
+            require(not item.is_symlink(), '运行数据含软链接')
+            info = item.stat()
+            require(item.is_file() or item.is_dir(), '运行数据含特殊文件')
+            entries[str(item.relative_to(root))] = {
+                'uid': info.st_uid, 'gid': info.st_gid, 'mode': info.st_mode & 0o7777,
+                'sha256': None if item.is_dir() else digest(item),
+            }
+    return entries
+
+
+def docker_env():
+    # Compose 查询和后续容器操作必须使用相同的 Docker 环境。
+    return {k: v for k, v in os.environ.items() if k in ('HOME', 'PATH', 'DOCKER_CONFIG', 'TMPDIR')}
+
+
+@contextmanager
+def maintenance(root):
+    # 对部署目录本身加锁，不在生产目录落锁文件。
+    import fcntl
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError('已有冷备任务，请等待完成') from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 def copy_item(src, dest):
@@ -147,9 +186,8 @@ class Deployment:
         if self.project:
             cmd.extend(['-p', self.project])
         # 避免当前终端的同名配置覆盖所选部署目录。
-        env = {k: v for k, v in os.environ.items() if k in ('HOME','PATH','DOCKER_CONFIG','TMPDIR')}
         return run(cmd + list(args), 'Compose ' + args[0] + ' 失败，请检查 Docker、项目名及配置文件',
-                   self.root, env)
+                   self.root, docker_env())
 
     def prepare_nas(self, dest, address, uid, gid):
         require(self.nas, 'Remote 使用现有域名证书和部署配置')
@@ -267,13 +305,15 @@ class Deployment:
 
     def containers(self, ids, stopped):
         require(len(ids) == 2, '应有两个容器，请检查项目名、缺失服务和重复实例')
-        containers = json.loads(run(['docker', 'inspect', *ids], '容器检查失败'))
+        containers = json.loads(run(['docker', 'inspect', *ids], '容器检查失败', env=docker_env()))
         seen = set()
+        originals = {}
         for container in containers:
             labels = container['Config']['Labels']
             service = labels['com.docker.compose.service']
             require(service in self.mounts and service not in seen, '容器服务与部署不符')
             seen.add(service)
+            originals[service] = container.get('Id')
             require(labels['com.docker.compose.project.working_dir'] == str(self.root),
                     '容器部署目录与当前目录不一致')
             status = container['State']['Status']
@@ -288,6 +328,7 @@ class Deployment:
             expected = {key: self.root/value for key,value in self.mounts[service].items()}
             require(actual == expected, '实际挂载与标准部署不一致，需先核对外部数据、证书与覆盖文件')
         require(seen == set(self.mounts), '容器数量异常')
+        return originals
 
     def install(self, build):
         ids = self.compose('ps', '-aq', 'gateway', 'mosquitto').split()
@@ -304,28 +345,98 @@ class Deployment:
         self.compose('up', '-d', '--build' if build else '--no-build')
         self.doctor(wait=True)
 
-    def snapshot(self, dest):
-        require(self.root not in dest.parents, '备份须放在项目目录之外')
+    def _container_ids(self, stopped):
         ids = self.compose('ps', '-aq', 'gateway', 'mosquitto').decode().split()
-        self.containers(ids, stopped=True)
+        return self.containers(ids, stopped)
+
+    def _restart_originals(self, originals):
+        failed = []
+        for service in ('mosquitto', 'gateway'):
+            try:
+                run(['docker', 'start', originals[service]], '启动失败', env=docker_env())
+            except (OSError, ValueError):
+                failed.append(service)
+        require(not failed, '原容器启动失败，请立即核对：' + ', '.join(failed))
+        require(self._container_ids(False) == originals, '重启后容器已变化，请立即核对原项目')
+        self.doctor(wait=True)
+
+    def snapshot(self, dest, restart=False):
+        require(self.root not in dest.parents, '备份须放在项目目录之外')
+        require(not dest.exists() and not dest.is_symlink(), '目标已存在，拒绝覆盖')
+        with maintenance(self.root):
+            if restart:
+                self._backup_running(dest)
+            else:
+                self._copy_snapshot(dest, self._container_ids(True))
+
+    def _backup_running(self, dest):
+        require(not any(os.getenv(k) for k in ('DOCKER_HOST', 'DOCKER_CONTEXT')),
+                '自动停启不支持 Docker 环境覆盖，请核对本机上下文')
+        endpoint = run(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'],
+                       '无法确认 Docker 上下文', env=docker_env()).strip()
+        require(endpoint.startswith(b'unix:///'), '自动停启仅支持本机 Docker 套接字')
+        # 只有两个标准容器都运行时才接管停启。提前检查备份目录可写。
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.mimivent-check-'):
+            pass
+        originals = self._container_ids(False)
+        require(all(isinstance(v, str) and len(v) == 64 and
+                    all(c in '0123456789abcdef' for c in v) for v in originals.values())
+                and len(set(originals.values())) == 2, '未能确认原容器 ID')
+        self.check()
+        try:
+            for service in ('gateway', 'mosquitto'):
+                run(['docker', 'stop', originals[service]], '停止原容器失败', env=docker_env())
+            require(self._container_ids(True) == originals, '停止后容器已变化，取消备份')
+            self._copy_snapshot(dest, originals)
+        finally:
+            # 即使只停了一半、校验失败或收到 Ctrl+C，也尝试拉起原来的两个容器。
+            print('正在启动原容器并复查服务', file=sys.stderr)
+            try:
+                self._restart_originals(originals)
+            except Exception:
+                print('原服务恢复未确认，请立即核对两个容器并运行 doctor。'
+                      + ('备份目录已生成，请单独 verify。' if dest.exists() else '本次未生成备份。'),
+                      file=sys.stderr)
+                raise
+
+    def _copy_snapshot(self, dest, originals):
         def build(stage):
             payload = stage/'payload'
+            before = state_inventory(self.root, self.state)
             for name in self.code + self.state:
                 src = self.root/name
                 require(src.resolve() == src, '不支持间接挂载或软链接')
                 copy_item(src, payload/name)
-            manifest = {'mode':self.mode, 'sha256':inventory(payload)}
+            require(state_inventory(payload, self.state) == before, '运行数据复制校验失败')
+            manifest = {'version': 2, 'mode': self.mode, 'sha256': inventory(payload, before),
+                        'state': before}
             (stage/'manifest.json').write_text(json.dumps(manifest, indent=2))
+            require(self._container_ids(True) == originals, '备份期间容器已变化，未发布备份')
         publish(dest, build)
+
+    def verify(self, source):
+        require(not (source/'manifest.json').is_symlink(), '不接受符号链接清单')
+        manifest = json.loads((source/'manifest.json').read_text())
+        require(isinstance(manifest, dict) and manifest.get('version', 1) in (1, 2),
+                '不支持此备份格式')
+        require(manifest.get('mode') == self.mode, '备份模式不匹配')
+        payload = source/'payload'
+        require(payload.is_dir() and not payload.is_symlink(), '备份校验失败')
+        for name in self.state + self.code:
+            require((payload/name).exists(), '备份缺少必要项目：' + name)
+        state = state_inventory(payload, self.state)
+        require(inventory(payload, state) == manifest.get('sha256'), '备份校验失败')
+        if manifest.get('version') == 2:
+            require(state == manifest.get('state'), '运行数据、目录或属主权限校验失败')
+        else:
+            print('旧版备份仅能验证文件内容，无法确认备份时的属主和权限', file=sys.stderr)
+        return manifest['sha256'], state
 
     def restore(self, source, dest, upgrade=False):
         require(source not in dest.parents and self.root not in dest.parents,
                 '恢复目录必须独立于备份和源项目')
-        require(not (source/'manifest.json').is_symlink(), '不接受符号链接清单')
-        manifest = json.loads((source/'manifest.json').read_text())
-        require(manifest['mode'] == self.mode, '备份模式不匹配')
+        hashes, state = self.verify(source)
         payload = source/'payload'
-        require(not payload.is_symlink() and inventory(payload) == manifest['sha256'], '备份校验失败')
         def build(stage):
             for name in self.state:
                 copy_item(payload/name, stage/name)
@@ -336,8 +447,9 @@ class Deployment:
             logs.mkdir(parents=True)
             if os.geteuid() == 0:
                 os.chown(logs, 1883, 1883)
+            require(state_inventory(stage, self.state) == state, '恢复后的运行数据或权限校验失败')
             if not upgrade:
-                require(inventory(stage) == manifest['sha256'], '恢复后校验失败')
+                require(inventory(stage, state) == hashes, '恢复后校验失败')
         publish(dest, build)
 
 
@@ -354,19 +466,27 @@ def main():
     sub.add_parser('check')
     sub.add_parser('doctor')
     sub.add_parser('install').add_argument('--build', action='store_true')
-    sub.add_parser('backup').add_argument('dest', type=Path)
+    backup = sub.add_parser('backup')
+    backup.add_argument('dest', type=Path)
+    backup.add_argument('--restart', action='store_true', help='短暂停止两个运行中的原容器，冷备后启动并检查')
+    sub.add_parser('verify').add_argument('source', type=Path)
     for action in ('restore','upgrade'):
         parser = sub.add_parser(action)
         parser.add_argument('source', type=Path)
         parser.add_argument('dest', type=Path)
     args = cli.parse_args()
     app = Deployment(Path(__file__).resolve().parents[1], args.mode, args.project)
+    if hasattr(args, 'dest'):
+        require(not args.dest.is_symlink(), '目标不能是软链接')
     if args.action == 'prepare':
         app.prepare_nas(args.dest.resolve(), args.ip, args.uid, args.gid)
         print('已生成独立 NAS 部署目录，未启动服务')
     elif args.action == 'backup':
-        app.snapshot(args.dest.resolve())
-        print('冷备完成，请按维护计划恢复服务')
+        app.snapshot(args.dest.resolve(), restart=args.restart)
+        print('冷备完成，原服务已恢复' if args.restart else '冷备完成，请按维护计划恢复服务')
+    elif args.action == 'verify':
+        app.verify(args.source.resolve())
+        print('备份校验通过，未修改部署或启动容器')
     elif args.action in ('restore','upgrade'):
         app.restore(args.source.resolve(), args.dest.resolve(), args.action == 'upgrade')
         print('已生成独立目录，未启动或切换服务。请检查挂载、证书和目录权限')

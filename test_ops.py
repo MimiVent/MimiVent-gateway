@@ -188,3 +188,204 @@ class Operations(unittest.TestCase):
             check.assert_called_once_with(ports=True)
             compose.assert_called_with('up', '-d', '--no-build')
             doctor.assert_called_once_with(wait=True)
+
+    @contextlib.contextmanager
+    def running(self, mode='nas', fail=None):
+        self.fixture(mode)
+        events = []
+        status = {'gateway': 'running', 'mosquitto': 'running'}
+        ids = {'gateway': 'a' * 64, 'mosquitto': 'b' * 64}
+
+        def docker(args, error, **kwargs):
+            if args[1] == 'context':
+                return b'unix:///var/run/docker.sock'
+            if args[1] == 'inspect':
+                rows = self.records('running')
+                for row in rows:
+                    service = row['Config']['Labels']['com.docker.compose.service']
+                    row['Id'] = ids[service]
+                    row['State']['Status'] = status[service]
+                return json.dumps(rows).encode()
+            op, container = args[1:]
+            service = next(name for name, value in ids.items() if value == container)
+            events.append((op, service))
+            if fail == events[-1]:
+                raise ValueError(error)
+            status[service] = {'start': 'running', 'stop': 'exited'}[op]
+            return b''
+
+        with patch.dict('os.environ', {'DOCKER_HOST':'', 'DOCKER_CONTEXT':''}), \
+             patch.object(self.app, 'compose', return_value=b'a\nb\n'), \
+             patch('scripts.ops.run', side_effect=docker), \
+             patch.object(self.app, 'check'), patch.object(self.app, 'doctor'), \
+             contextlib.redirect_stderr(io.StringIO()):
+            yield events
+
+    def test_automatic_cold_backup_starts_original_ids_in_order(self):
+        with self.running('remote') as events:
+            self.app.snapshot(self.backup, restart=True)
+            self.assertEqual(events, [('stop','gateway'),('stop','mosquitto'),
+                                      ('start','mosquitto'),('start','gateway')])
+            self.app.doctor.assert_called_once_with(wait=True)
+            self.app.verify(self.backup)
+
+    def test_recover_from_partial_stop(self):
+        with self.running(fail=('stop','mosquitto')) as events:
+            with self.assertRaisesRegex(ValueError, '停止原容器'):
+                self.app.snapshot(self.backup, restart=True)
+            self.assertEqual(events[-2:], [('start','mosquitto'),('start','gateway')])
+            self.app.doctor.assert_called_once_with(wait=True)
+            self.assertFalse(self.backup.exists())
+
+    def test_restart_after_interrupted_copy(self):
+        with self.running() as events, patch('scripts.ops.copy_item',side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.app.snapshot(self.backup, restart=True)
+            self.assertEqual(events[-2:], [('start','mosquitto'),('start','gateway')])
+            self.app.doctor.assert_called_once_with(wait=True)
+            self.assertFalse(self.backup.exists())
+
+    def test_failed_broker_restart_does_not_skip_gateway(self):
+        with self.running(fail=('start','mosquitto')) as events:
+            with self.assertRaisesRegex(ValueError, 'mosquitto'):
+                self.app.snapshot(self.backup, restart=True)
+            self.assertEqual(events[-1], ('start','gateway'))
+            self.app.verify(self.backup)
+
+    def test_no_stop_for_unsafe_target_or_wrong_context(self):
+        with self.running() as events:
+            with self.assertRaises(ValueError):
+                self.app.snapshot(self.root/'backup', restart=True)
+            with self.assertRaises(ValueError):
+                self.app.snapshot(self.base, restart=True)
+            with patch.dict('os.environ', {'DOCKER_HOST':'tcp://example.test'}):
+                with self.assertRaisesRegex(ValueError,'覆盖'):
+                    self.app.snapshot(self.backup, restart=True)
+            with ops.maintenance(self.root), self.assertRaisesRegex(ValueError,'已有冷备'):
+                self.app.snapshot(self.backup, restart=True)
+            self.assertFalse(events)
+
+    def test_metadata_and_empty_directory_protection(self):
+        self.fixture()
+        self.snapshot()
+        env = self.backup/'payload/.env'
+        original = env.stat().st_mode
+        env.chmod(original ^ 0o040)
+        with self.assertRaisesRegex(ValueError,'权限'):
+            self.app.restore(self.backup,self.dest,True)
+        env.chmod(original)
+        (self.backup/'payload/tls').rmdir()
+        with self.assertRaisesRegex(ValueError,'缺少'):
+            self.app.verify(self.backup)
+        self.assertFalse(self.dest.exists())
+
+    def test_corrupt_copy_is_not_published_on_upgrade(self):
+        self.fixture('remote')
+        self.snapshot()
+        copy = ops.copy_item
+        def corrupt(src,dest):
+            copy(src,dest)
+            if dest.name == 'auth.sqlite':
+                dest.write_bytes(b'bad')
+        with patch('scripts.ops.copy_item',side_effect=corrupt):
+            with self.assertRaisesRegex(ValueError,'恢复后'):
+                self.app.restore(self.backup,self.dest,True)
+        self.assertFalse(self.dest.exists())
+        self.app.verify(self.backup)
+
+    def test_legacy_manifest_still_restores(self):
+        self.fixture()
+        self.snapshot()
+        path = self.backup/'manifest.json'
+        manifest = json.loads(path.read_text())
+        path.write_text(json.dumps({k:manifest[k] for k in ('mode','sha256')}))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.app.restore(self.backup,self.dest)
+        self.assertIn('旧版备份',err.getvalue())
+        self.assertEqual((self.dest/'.env').read_bytes(),(self.root/'.env').read_bytes())
+
+    def exercise_migration(self, mode):
+        import hashlib
+        import sqlite3
+        node = shutil.which('node')
+        if not node or subprocess.run([node, '-e', "require('node:sqlite')"],
+                                      capture_output=True).returncode:
+            self.skipTest('需要 Node 22.22.2 的 node:sqlite')
+        self.fixture(mode)
+        data = self.app.state[-2]
+        db_file = self.root/data/'gateway.sqlite'
+        db = sqlite3.connect(db_file)
+        try:
+            db.execute('''CREATE TABLE app_credentials (
+                app_instance_id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+                token_hash TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL,
+                created_at INTEGER NOT NULL, revoked_at INTEGER)''')
+            for key, revoked in [('a', None), ('b', 2)]:
+                token_hash = hashlib.sha256((key * 43).encode()).hexdigest()
+                db.execute('INSERT INTO app_credentials VALUES (?,?,?,?,?,?,?)',
+                           (key * 32, 'd' * 32, token_hash, 'control', '测试手机', 1, revoked))
+            db.commit()
+        finally:
+            db.close()
+        original = ops.digest(db_file)
+        self.snapshot()
+        self.app.restore(self.backup, self.dest, upgrade=True)
+        # 使用候选目录实际授权模块进行迁移。第二次打开模拟数据库重启。
+        probe = """
+          import {DatabaseSync} from 'node:sqlite';
+          import {AuthorizationStore} from './auth_store.mjs';
+          import assert from 'node:assert/strict';
+          const dir = process.argv[1];
+          const db = new DatabaseSync(dir + '/gateway.sqlite');
+          const auth = new AuthorizationStore(db, dir);
+          const phone = key => auth.authenticateApp({headers: {
+            authorization: 'Bearer ' + key.repeat(43),
+            'x-app-instance-id': key.repeat(32),
+          }}, 'd'.repeat(32));
+          assert.ok(phone('a').entry);
+          assert.equal(phone('b').status, 403);
+          assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+          db.close();
+        """
+        for _ in range(2):
+            subprocess.run([node, '--input-type=module', '-e', probe, data],
+                           cwd=self.dest, check=True, capture_output=True)
+        self.assertNotEqual(ops.digest(self.dest/data/'gateway.sqlite'), original)
+        self.assertEqual(ops.digest(db_file), original)
+        rollback = self.base/'rollback'
+        self.app.restore(self.backup, rollback)
+        self.assertEqual(ops.digest(rollback/data/'gateway.sqlite'), original)
+        self.assertEqual(ops.digest(rollback/self.app.env), ops.digest(self.root/self.app.env))
+
+    def test_nas_migration_and_rollback(self):
+        self.exercise_migration('nas')
+
+    def test_remote_migration_and_rollback(self):
+        self.exercise_migration('remote')
+
+    def test_unhealthy_restart_keeps_backup_but_reports_failure(self):
+        with self.running() as events:
+            self.app.doctor.side_effect = ValueError('时钟未就绪')
+            with self.assertRaisesRegex(ValueError, '时钟未就绪'):
+                self.app.snapshot(self.backup, restart=True)
+            self.assertEqual(events[-2:], [('start','mosquitto'),('start','gateway')])
+            self.app.verify(self.backup)
+
+    def test_backup_rejects_container_replacement_before_publish(self):
+        self.fixture()
+        original = {'gateway':'a'*64, 'mosquitto':'b'*64}
+        replaced = {**original, 'gateway':'c'*64}
+        with patch.object(self.app, '_container_ids', side_effect=[original, replaced]):
+            with self.assertRaisesRegex(ValueError, '容器已变化'):
+                self.app.snapshot(self.backup)
+        self.assertFalse(self.backup.exists())
+
+    def test_verify_command_runs_without_docker_or_secret_output(self):
+        self.fixture('remote')
+        self.snapshot()
+        import sys
+        result = subprocess.run([sys.executable, self.root/'scripts/ops.py',
+                                 'remote', 'verify', self.backup], env={'PATH':''},
+                                capture_output=True, text=True, check=True)
+        self.assertIn('备份校验通过', result.stdout)
+        self.assertNotIn(self.secret, result.stdout + result.stderr)

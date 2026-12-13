@@ -54,7 +54,28 @@ docker compose --env-file .env.remote -f compose.remote.yaml exec gateway npm ru
 
 ## 冷备、恢复与升级预演
 
-在维护窗口操作，停止服务期间手机网关控制中断。提前保存当前镜像及其摘要，保留老目录。以下为 NAS 示例，Remote 替换为 remote、.env.remote 和 compose.remote.yaml。先核对项目名，确认服务对应当前目录。若旧部署没有脚本，先把本版 scripts/ops.py 放入旧部署的 scripts 目录，检查源码和挂载是否完整。
+在维护窗口操作，停止服务期间手机网关控制中断。提前保存当前镜像及其摘要，保留老目录。先保存原镜像及摘要，保留旧部署目录。提前创建备份父目录，确保空间足够。目标必须是部署目录之外的新目录。备份包含明文凭据、私钥、授权库、Broker 持久数据、部署文件与挂载代码。请离线保密保存，勿提交 Git。镜像、宿主机服务配置、日志与时间快照需另行处理。
+
+### 运行中的标准部署
+
+**以下两条备份命令会中断网关服务。只执行与当前部署对应的一条。** 在待备份的部署目录中运行。旧部署可先更新该目录下的 `scripts/ops.py`，不要直接在新版本目录操作旧容器。
+
+```sh
+python3 scripts/ops.py nas backup /backup/mimivent-nas-01 --restart
+python3 scripts/ops.py remote --project mimivent-remote backup /backup/mimivent-remote-01 --restart
+```
+
+项目名以实际部署为准。脚本要求本机 Unix 套接字、两个运行中的标准容器、正确的挂载和通过预检的配置。检测到 Docker 环境覆盖、目标已存在或同目录另有脚本在备份时，会在停机前退出。不要在维护期间切换 Docker 上下文或用其他工具操作容器。
+
+脚本先停 Gateway，再停 Broker。停机后核对容器身份，复制并校验数据。即使复制失败或按一次 Ctrl+C 中断，脚本也会尝试按原容器 ID 先启动 Broker，再启动 Gateway，并复查服务。不会创建新容器或切换镜像。
+
+- 只有命令成功退出且显示原服务已恢复，才能认定备份和服务检查都通过。
+- 如果强制结束进程、主机断电或恢复失败，请先核对下方的容器列表，确认是原项目后启动原服务，再执行 `doctor`。备份目录已存在时可单独运行 `verify`，不要直接覆盖。
+- 如需保持停机进行最终切换，使用下面的手动方式。
+
+### 手动冷备
+
+以下为 NAS 示例，Remote 替换为 remote、.env.remote 和 compose.remote.yaml，并带上实际项目名。
 
 ```sh
 docker compose --env-file .env -f compose.yaml ps
@@ -64,7 +85,18 @@ docker compose --env-file .env -f compose.yaml start mosquitto gateway
 python3 scripts/ops.py nas doctor
 ```
 
-逐行执行。**即使备份失败也要启动原服务并复查**。脚本不会自行停止或拉起旧服务。备份父目录应提前建立，目标目录必须不存在。备份包含明文凭据、私钥、授权库、Broker 持久数据、项目部署文件和挂载代码。离线保密保存，勿提交 Git。备份不包含 Docker 镜像、宿主机服务配置、日志或过期时间快照。SHA-256 用于检测内容变化，不认证来源，仅恢复自己保管的可信备份。
+逐行执行。未传 `--restart` 时，脚本只接受已停止的容器，不负责启停。**备份失败也要启动原服务并复查。**
+
+### 离线校验和恢复
+
+```sh
+python3 scripts/ops.py nas verify /backup/mimivent-nas-01
+python3 scripts/ops.py remote verify /backup/mimivent-remote-01
+```
+
+`verify` 无需 Docker。新版清单会核对文件内容，以及环境文件、证书、Broker 目录与持久数据的属主、权限和空目录。跨主机转移时保留数字 UID/GID 和权限。旧版清单仍可恢复，但无法核对原始属主及权限。SHA-256 只能检测内容变化，请只使用自己保管的可信备份。
+
+以下沿用手动冷备示例的路径。使用自动冷备时请替换为对应目录。
 
 ```sh
 python3 scripts/ops.py nas restore /backup/mimivent-01 /opt/mimivent-rehearsal
@@ -72,6 +104,6 @@ python3 scripts/ops.py nas restore /backup/mimivent-01 /opt/mimivent-rehearsal
 python3 scripts/ops.py nas upgrade /backup/mimivent-01 /opt/mimivent-candidate
 ```
 
-restore 使用备份中的代码。upgrade 使用当前源码和备份中的运行数据、证书、Broker 配置及环境变量。两者都只生成新目录，不启动服务。旧 .env.remote 中的 GATEWAY_IMAGE 仍然保留，需在候选副本中核对并改为目标版本。按实际目录重设时间健康服务，核对 UID/GID、挂载和证书，进入新目录执行 check。
+restore 使用备份中的代码。upgrade 使用当前源码和备份中的运行数据、证书、Broker 配置及环境变量。两者都先核对写入副本后的运行数据和权限，再生成新目录，不启动服务。旧 .env.remote 中的 GATEWAY_IMAGE 仍然保留，需在候选副本中核对并改为目标版本。按实际目录重设时间健康服务，核对 UID/GID、挂载和证书，进入新目录执行 check。
 
 隔离演练请在独立测试主机或隔离网络中进行，避免重复占用生产端口和连接同一设备。切换前重新停机制作最终快照，避免丢失预演期间新增的授权。验证新实例的 doctor、旧手机读取、授权与统计后再结束维护。若需回退，先停候选实例，使用保留的原目录、原镜像和对应数据启动，不能直接让旧代码打开新版迁移后的库。移除容器时用对应项目的 compose down，保留持久目录，脚本不提供删除数据操作。
