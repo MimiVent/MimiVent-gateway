@@ -1,14 +1,14 @@
 # MimiVent NAS 网关
 
-> 2026-12-26 发布基线：BLE、NAS、Remote 固件 `v0.7.4`，配套 Android `v0.7.5+16` 和 Gateway `v0.2.2`。BLE 可独立使用，NAS 和 Remote 分别使用局域网和远程网关。后续回归需分别记录路由器恢复、Broker 重启和弱网重连耗时，升级仅限同类固件。
+> 2026-12-26 发布基线：BLE、NAS、Remote 固件 `v0.7.4`，配套 Android `v0.7.6+17` 和 Gateway `v0.2.2`。BLE 可独立使用，NAS 和 Remote 分别使用局域网和远程网关。后续回归需分别记录路由器恢复、Broker 重启和弱网重连耗时，升级仅限同类固件。
 
-> 当前 Gateway 为 `v0.2.2`，配套 App `v0.7.5+16` 和固件 `v0.7.4`。
+> 当前 Gateway 为 `v0.2.2`，配套 App `v0.7.6+17` 和固件 `v0.7.4`。
 
 NAS Gateway 供可信家庭局域网部署。Remote Gateway/TLS 已验证 ESP32-C3 控制、统计、Broker 重启恢复与 BLE OTA 后 MQTT 恢复；WiFi/路由器恢复耗时待补测，跨类型 OTA 暂不支持。变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 局域网内的 HTTPS 控制 API 与 Mosquitto MQTT Broker。设备只保存一个 NAS 服务凭据；Gateway 保存该凭据并代理 MQTT 控制。每部手机使用 Gateway 单独签发的访问凭据，由 Gateway 管理成员权限；设备继续验证服务凭据、请求去重和控制租约。
 
-本版（`v0.2.2`）配套固件 `v0.7.4` 和 App `v0.7.5+16`。首次配置由 App 经 BLE 为设备建立服务凭据，再由 Gateway 核验设备状态并签发手机访问凭据。控制仍使用设备预检与执行两阶段协议；设备使用自身计时拒绝过期请求，不依赖联网校时。App 对结果未知的控制保留原请求，后续点击只查询；核对设备实际状态后，可在 App 中结束上次结果确认。
+本版（`v0.2.2`）配套固件 `v0.7.4` 和 App `v0.7.6+17`。首次配置由 App 经 BLE 为设备建立服务凭据，再由 Gateway 核验设备状态并签发手机访问凭据。控制仍使用设备预检与执行两阶段协议；设备使用自身计时拒绝过期请求，不依赖联网校时。App 对结果未知的控制保留原请求，后续点击只查询；核对设备实际状态后，可在 App 中结束上次结果确认。
 
 > **远程部署状态**：仓库另含 `compose.remote.yaml` 与 Remote URI 支持，供独立公网 Gateway/MQTT TLS 部署。ESP32-C3 开发验收已通过控制、统计、Broker 重启恢复和 BLE OTA 后 MQTT 恢复；WiFi/路由器恢复耗时待补测。NAS Compose 与 NAS `mqtt://` 部署保持原样。
 
