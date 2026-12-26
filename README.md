@@ -1,14 +1,14 @@
 # MimiVent NAS 网关
 
-> 2026-12-13 发布基线：BLE、NAS、Remote 固件 v0.7.2 均已由维护者确认验收并发布，配套 Android v0.7.2+13 和 Gateway v0.2.1。BLE 可独立使用，NAS 和 Remote 分别使用局域网和远程网关。历史 P3 记录保留当时的验证范围。后续回归需分别记录路由器恢复、Broker 重启和弱网重连耗时，升级仅限同类固件。
+> 2026-12-26 发布基线：BLE、NAS、Remote 固件 `v0.7.4`，配套 Android `v0.7.4+15` 和 Gateway `v0.2.2`。BLE 可独立使用，NAS 和 Remote 分别使用局域网和远程网关。后续回归需分别记录路由器恢复、Broker 重启和弱网重连耗时，升级仅限同类固件。
 
-> 当前 NAS Gateway 为 `v0.2.1`，配套 App `v0.7.2+13` 和 NAS 固件 `v0.7.2`。
+> 当前 Gateway 为 `v0.2.2`，配套 App `v0.7.4+15` 和固件 `v0.7.4`。
 
 NAS Gateway 供可信家庭局域网部署。Remote Gateway/TLS 已验证 ESP32-C3 控制、统计、Broker 重启恢复与 BLE OTA 后 MQTT 恢复；WiFi/路由器恢复耗时待补测，跨类型 OTA 暂不支持。变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 局域网内的 HTTPS 控制 API 与 Mosquitto MQTT Broker。设备只保存一个 NAS 服务凭据；Gateway 保存该凭据并代理 MQTT 控制。每部手机使用 Gateway 单独签发的访问凭据，由 Gateway 管理成员权限；设备继续验证服务凭据、请求去重和控制租约。
 
-本版验收使用 NAS 固件 `v0.7.2` 和 App `v0.7.2+13`。首次配置由 App 经 BLE 为设备建立服务凭据，再由 Gateway 核验设备状态并签发手机访问凭据。控制仍使用设备预检与执行两阶段协议；设备使用自身计时拒绝过期请求，不依赖联网校时。App 对结果未知的控制保留原请求，后续点击只查询；核对设备实际状态后，可在 App 中结束上次结果确认。
+本版（`v0.2.2`）配套固件 `v0.7.4` 和 App `v0.7.4+15`。首次配置由 App 经 BLE 为设备建立服务凭据，再由 Gateway 核验设备状态并签发手机访问凭据。控制仍使用设备预检与执行两阶段协议；设备使用自身计时拒绝过期请求，不依赖联网校时。App 对结果未知的控制保留原请求，后续点击只查询；核对设备实际状态后，可在 App 中结束上次结果确认。
 
 > **远程部署状态**：仓库另含 `compose.remote.yaml` 与 Remote URI 支持，供独立公网 Gateway/MQTT TLS 部署。ESP32-C3 开发验收已通过控制、统计、Broker 重启恢复和 BLE OTA 后 MQTT 恢复；WiFi/路由器恢复耗时待补测。NAS Compose 与 NAS `mqtt://` 部署保持原样。
 
@@ -191,11 +191,11 @@ python3 time_health_provider.py data/time-health/time-health.json --watch --inte
 
 ### 下载 Gateway 镜像或自行构建
 
-正式发布包将附带 `mimivent-gateway-0.2.1-linux-amd64.tar.gz`，对应飞牛等 x86-64 NAS，镜像标签是 `mimivent-gateway:0.2.1`。在电脑下载后传到 NAS，再加载镜像：
+正式发布包将附带 `mimivent-gateway-0.2.2-linux-amd64.tar.gz`，对应飞牛等 x86-64 NAS，镜像标签是 `mimivent-gateway:0.2.2`。在电脑下载后传到 NAS，再加载镜像：
 
 ```sh
-scp mimivent-gateway-0.2.1-linux-amd64.tar.gz admin@NAS_IP:/tmp/
-ssh admin@NAS_IP 'gzip -dc /tmp/mimivent-gateway-0.2.1-linux-amd64.tar.gz | sudo docker load'
+scp mimivent-gateway-0.2.2-linux-amd64.tar.gz admin@NAS_IP:/tmp/
+ssh admin@NAS_IP 'gzip -dc /tmp/mimivent-gateway-0.2.2-linux-amd64.tar.gz | sudo docker load'
 cd /vol1/1000/docker/mimivent
 sudo docker compose -f compose.yaml up -d gateway
 sudo docker compose -f compose.yaml ps
@@ -210,15 +210,15 @@ sudo docker compose -f compose.yaml ps
 在可拉取 Node 基础镜像的电脑上：
 
 ```sh
-docker buildx build --platform linux/amd64 --load -t mimivent-gateway:0.2.1 .
-docker save -o /tmp/mimivent-gateway-0.2.1-linux-amd64.tar mimivent-gateway:0.2.1
-scp /tmp/mimivent-gateway-0.2.1-linux-amd64.tar admin@NAS_IP:/tmp/
+docker buildx build --platform linux/amd64 --load -t mimivent-gateway:0.2.2 .
+docker save -o /tmp/mimivent-gateway-0.2.2-linux-amd64.tar mimivent-gateway:0.2.2
+scp /tmp/mimivent-gateway-0.2.2-linux-amd64.tar admin@NAS_IP:/tmp/
 ```
 
 再在 NAS 上：
 
 ```sh
-sudo docker load -i /tmp/mimivent-gateway-0.2.1-linux-amd64.tar
+sudo docker load -i /tmp/mimivent-gateway-0.2.2-linux-amd64.tar
 cd /vol1/1000/docker/mimivent
 sudo docker compose -f compose.yaml up -d gateway
 sudo docker compose -f compose.yaml ps
@@ -244,7 +244,7 @@ docker compose down
 
 `docker compose down` 不会删除 MQTT 持久化数据。证书、`.env`、Mosquitto 密码文件及 `data/` 应纳入 NAS 自己的备份，但不要提交版本库。
 
-## Remote Gateway 与 MQTT TLS（v0.2.1）
+## Remote Gateway 与 MQTT TLS（v0.2.2）
 
 此部署面向有公网 Linux 主机和域名的用户，与 NAS 部署独立运行。Remote 设备直接连公网 MQTT TLS；不需要 NAS、不包含 NAS Broker 回退。普通手机通过 HTTPS Gateway 访问，BLE 仍是设备本地兜底。Remote 已完成当前 P3 开发验收范围内的 C3 实机控制、统计、Broker 重启恢复和 BLE OTA 后恢复；WiFi/路由器恢复耗时待补测，跨类型 OTA 暂不支持。
 
