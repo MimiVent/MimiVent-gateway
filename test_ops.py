@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -46,6 +47,20 @@ class Operations(unittest.TestCase):
         subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2',
                         '-keyout',folder/key,'-out',folder/cert,'-subj','/CN=test',
                         '-addext','subjectAltName='+san],check=True,capture_output=True)
+
+    def test_port_probe_rejects_listener_but_allows_closed_connection(self):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            address = listener.getsockname()
+            with self.assertRaisesRegex(ValueError, '无法绑定'):
+                ops.check_tcp_port(*address)
+            with socket.create_connection(address, timeout=2) as client:
+                conn, _ = listener.accept()
+                conn.close()
+                self.assertEqual(client.recv(1), b'')
+        ops.check_tcp_port(*address)
 
     def test_real_compose_and_tls(self):
         for mode in ('nas','remote'):

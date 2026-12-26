@@ -8,7 +8,7 @@ import { certificateFingerprint, createSetupArtifacts, renderSetupPage } from '.
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { AuthorizationStore } from './auth_store.mjs';
-import { resolveControlDuringReset } from './reset_control_guard.mjs';
+import { classifyControlAck, isUnknownControlError, resolveControlDuringReset } from './reset_control_guard.mjs';
 
 const config = readConfig();
 const setupArtifacts = await createSetupArtifacts({
@@ -100,7 +100,8 @@ const stateSnapshotPrune = database.prepare(`
 const authorization = new AuthorizationStore(database, config.dataDir);
 authorization.recoverInterruptedResets();
 const resettingDevices = new Set();
-const resettingUncertainRequests = new Map();
+// 只存摘要和错误，不保存命令或明文凭据。重置中断、execute 结果未知共用同一过期/清理策略。
+const uncertainRequests = new Map();
 let mqttClient;
 let mqttReady = false;
 let mqttTimeReady = false;
@@ -135,7 +136,6 @@ let observedTimeHealthAgeAtReadMs = 0;
 let observedTimeHealth = null;
 const completed = new Map();
 const state = new Map();
-const availability = new Map();
 const maxPending = 64;
 const maxPendingQueries = 2;
 const maxCompleted = 512;
@@ -344,7 +344,7 @@ function readCachedState(request, deviceId) {
   if (decodedState.error) return {code: 502, body: {error: decodedState.error}};
   const {state: statePayload, envelope} = decodedState;
   const ageMs = Math.max(0, performance.now() - entry.receivedMonotonicAt);
-  const fresh = !entry.retained && ageMs <= stateFreshnessMs;
+  const fresh = !entry.retained && !entry.offline && ageMs <= stateFreshnessMs;
   const {authTokens: _authTokens, ...visibleState} = statePayload;
   return {code: 200, body: {
     ...visibleState,
@@ -412,6 +412,7 @@ function validateQueryAccess(request, deviceId) {
   const service = authorization.readServiceCredential(deviceId);
   if (!service) return {code: 404, error: 'DEVICE_NOT_PROVISIONED'};
   const entry = state.get(deviceId);
+  if (entry?.offline) return {code: 503, error: 'DEVICE_OFFLINE'};
   if (!entry || entry.retained ||
       performance.now() - entry.receivedMonotonicAt > stateFreshnessMs) {
     return {code: 503, error: 'DEVICE_STATE_NOT_FRESH'};
@@ -467,6 +468,10 @@ function queryDevice(deviceId, tokenId, token, path) {
 }
 
 function publishQueryNow(deviceId, tokenId, token, path) {
+  // 排队时也可能收到遗嘱。
+  if (state.get(deviceId)?.offline) {
+    return Promise.reject(Object.assign(new Error('DEVICE_OFFLINE'), {status: 503}));
+  }
   if (!mqttReady || !mqttClient?.connected) {
     return Promise.reject(Object.assign(new Error('MQTT_UNAVAILABLE'), {status: 503}));
   }
@@ -575,34 +580,18 @@ function cleanCompleted(now = Date.now()) {
   while (completed.size > maxCompleted) {
     completed.delete(completed.keys().next().value);
   }
-  for (const [key, value] of resettingUncertainRequests) {
+  for (const [key, value] of uncertainRequests) {
     if (!resettingDevices.has(value.deviceId) && now - value.recordedAt > completedTtlMs) {
-      resettingUncertainRequests.delete(key);
+      uncertainRequests.delete(key);
     }
   }
-  while (resettingUncertainRequests.size > maxCompleted) {
-    resettingUncertainRequests.delete(resettingUncertainRequests.keys().next().value);
+  while (uncertainRequests.size > maxCompleted) {
+    uncertainRequests.delete(uncertainRequests.keys().next().value);
   }
 }
 
-function publishAndWait(command) {
-  const key = requestKey(command.deviceId, command.tokenId, command.requestId);
-  const digest = fingerprint(command);
-  cleanCompleted();
-  if (resettingDevices.has(command.deviceId)) {
-    const guard = resolveControlDuringReset({
-      key,
-      digest,
-      completed,
-      pending,
-      interruptedUncertain: resettingUncertainRequests,
-    });
-    if (guard.status === 200) return Promise.resolve(guard.body);
-    return Promise.reject(Object.assign(new Error(guard.body.error), {
-      status: guard.status,
-      commandPublished: guard.body.commandPublished,
-    }));
-  }
+// 调用方已清理过期记录并检查重置和离线状态；沿用同一份键和摘要，避免跨过期边界重新发布。
+function publishAndWait(command, key, digest) {
   const old = completed.get(key);
   if (old) {
     if (old.digest !== digest) {
@@ -615,18 +604,18 @@ function publishAndWait(command) {
     console.info(`[gw] control replay device=${command.deviceId} requestId=${command.requestId} status=${old.response.httpStatus}`);
     return Promise.resolve(old.response);
   }
-  const interrupted = resettingUncertainRequests.get(key);
+  const interrupted = uncertainRequests.get(key);
   if (interrupted) {
     if (interrupted.digest !== digest) {
-      console.warn(`[gw] control conflict device=${command.deviceId} requestId=${command.requestId} phase=reset_failed_uncertain`);
+      console.warn(`[gw] control conflict device=${command.deviceId} requestId=${command.requestId} phase=uncertain`);
       return Promise.reject(Object.assign(new Error('REQUEST_ID_CONFLICT'), {
         status: 409,
         commandPublished: true,
       }));
     }
     console.warn(`[gw] control interrupted-uncertain device=${command.deviceId} requestId=${command.requestId}`);
-    return Promise.reject(Object.assign(new Error('DEVICE_AUTH_RESET_RESULT_UNKNOWN'), {
-      status: 504,
+    return Promise.reject(Object.assign(new Error(interrupted.error), {
+      status: interrupted.status,
       commandPublished: true,
     }));
   }
@@ -703,6 +692,15 @@ function publishAndWait(command) {
       const phase = current && current.phase !== 'prepare' ? 'execute' : 'prepare';
       if (current) current.phase = 'terminal';
       pending.delete(key);
+      if (current && error.commandPublished === true) {
+        // 离线时重试同一 ID 也不能说「未下发」，更不能再次发送 execute。
+        uncertainRequests.set(key, {
+          deviceId: current.deviceId, digest, phase, recordedAt: Date.now(),
+          tokenId: current.tokenId, tokenHash: current.tokenHash,
+          error: error.message, status: error.status,
+        });
+        cleanCompleted();
+      }
       console.warn(`[gw] control result device=${command.deviceId} requestId=${command.requestId} phase=${phase} error=${error.message ?? 'unknown'} httpStatus=${error.status ?? 0} commandPublished=${error.commandPublished ?? 'unknown'}`);
       settle.reject(error);
     },
@@ -741,38 +739,41 @@ function onMqttMessage(messageTopic, payload, packet) {
   if (parts.length !== 4 || parts[0] !== 'mimivent' || parts[1] !== 'v1' ||
       !deviceIdPattern.test(parts[2])) return;
   const [, , deviceId, kind] = parts;
-  if (kind === 'state' || kind === 'availability') {
-    if (Buffer.byteLength(payload) <= 4096) {
-      const target = kind === 'state' ? state : availability;
-      const value = payload.toString('utf8');
-      const receivedAt = Date.now();
-      if (kind === 'state') {
-        const decodedState = decodeStateSnapshot(value, deviceId);
-        if (decodedState.error) {
-          console.error(`Rejected invalid state snapshot: ${decodedState.error}`);
-          return;
-        }
-        if (!shouldAcceptStateSnapshot(decodedState, target.get(deviceId),
-          packet.retain === true, deviceId)) return;
+  if (kind === 'availability') {
+    if (packet.retain || payload.length > 4096 || payload.toString('utf8') !== 'offline') return;
+    // 遗嘱立即使旧快照失效。online 不能复活它，须等通过校验的实时状态。
+    const snapshot = state.get(deviceId);
+    if (snapshot) snapshot.offline = true;
+    for (const entry of pending.values()) {
+      if (entry.deviceId === deviceId && entry.phase === 'prepare') {
+        entry.reject(Object.assign(new Error('DEVICE_OFFLINE'), {status: 503, commandPublished: false}));
       }
-      target.set(deviceId, {
-        value,
-        receivedAt,
-        receivedMonotonicAt: performance.now(),
-        retained: packet.retain === true,
-      });
-      // 仅实时离线通知影响进行中的只读查询；重连时的 retained 旧状态
-      // 不能用于推断当前查询是否中断。控制请求继续遵循原来的阶段保护。
-      if (kind === 'availability' && !packet.retain && value === 'offline') {
-        for (const query of [...pendingQueries.values()]) {
-          if (query.deviceId === deviceId) {
-            query.reject(Object.assign(new Error('DEVICE_OFFLINE'), {status: 503}));
-          }
-        }
-      }
-      if (kind === 'state') persistStateSnapshot(deviceId, value, receivedAt);
-      while (target.size > 32) target.delete(target.keys().next().value);
     }
+    for (const query of pendingQueries.values()) {
+      if (query.deviceId === deviceId) {
+        query.reject(Object.assign(new Error('DEVICE_OFFLINE'), {status: 503}));
+      }
+    }
+    return;
+  }
+  if (kind === 'state') {
+    if (payload.length > 4096) return;
+    const value = payload.toString('utf8');
+    const decodedState = decodeStateSnapshot(value, deviceId);
+    if (decodedState.error) {
+      console.error(`Rejected invalid state snapshot: ${decodedState.error}`);
+      return;
+    }
+    const previous = state.get(deviceId);
+    const retained = packet.retain === true;
+    if (!shouldAcceptStateSnapshot(decodedState, previous, retained, deviceId)) return;
+    const receivedAt = Date.now();
+    state.set(deviceId, {
+      value, receivedAt, receivedMonotonicAt: performance.now(), retained,
+      offline: retained && previous?.offline,
+    });
+    persistStateSnapshot(deviceId, value, receivedAt);
+    while (state.size > 32) state.delete(state.keys().next().value);
     return;
   }
   if (kind === 'time-request') {
@@ -864,20 +865,49 @@ function onMqttMessage(messageTopic, payload, packet) {
   }
   if (!ack || typeof ack !== 'object' || ack.version !== 2 ||
       !['ready', 'applied', 'rejected'].includes(ack.status) ||
-      !uuidPattern.test(ack.requestId ?? '') ||
+      typeof ack.requestId !== 'string' || !uuidPattern.test(ack.requestId) ||
       !Number.isInteger(ack.httpStatus) || ack.httpStatus < 100 || ack.httpStatus > 599) return;
-  const matching = [...pending.entries()].find(([, entry]) =>
-    entry.deviceId === deviceId && entry.requestId === ack.requestId);
-  if (!matching) {
-    console.warn(`[gw] ack unmatched device=${deviceId} requestId=${ack.requestId} phase=${ack.status}`);
+  const key = requestKey(deviceId, '', ack.requestId);
+  const entry = pending.get(key);
+  if (ack.status === 'ready' && entry?.phase !== 'prepare') return;
+  if (entry?.phase === 'prepare' && ack.status === 'applied') return;
+  if (ack.status === 'ready' && (!ack.body || typeof ack.body !== 'object' || Array.isArray(ack.body))) {
+    entry?.reject(Object.assign(new Error('INVALID_DEVICE_RESPONSE'), {status: 502, commandPublished: false}));
     return;
   }
-  const [, entry] = matching;
-  if (entry.phase === 'prepare' && ack.status === 'applied') return;
-  if (!ack.body || typeof ack.body !== 'object' || Array.isArray(ack.body)) {
-    entry.reject(Object.assign(new Error('INVALID_DEVICE_RESPONSE'), {
+  const finalAck = ack.status === 'ready' ? null : classifyControlAck(ack);
+  if (finalAck && !finalAck.valid) {
+    entry?.reject(Object.assign(new Error('INVALID_DEVICE_RESPONSE'), {
       status: 502,
       commandPublished: entry.phase !== 'prepare',
+    }));
+    return;
+  }
+  const unknownError = finalAck?.unknownError ?? null;
+  if (!entry) {
+    // 只有确实尝试执行过的请求可由迟到的最终 ACK 补全，ready 永不重发 execute。
+    const uncertain = uncertainRequests.get(key);
+    if (uncertain?.phase !== 'execute' || resettingDevices.has(deviceId) ||
+        uncertain.error === 'DEVICE_AUTH_RESET_RESULT_UNKNOWN' || isUnknownControlError(uncertain.error) ||
+        Date.now() - uncertain.recordedAt > completedTtlMs) return;
+    if (unknownError) {
+      // 迟到的设备未知也不能被后续重复 ACK 改成已完成；保留原过期时间。
+      uncertain.error = unknownError;
+      uncertain.status = 504;
+      return;
+    }
+    const {digest, tokenId, tokenHash} = uncertain;
+    uncertainRequests.delete(key);
+    completed.set(key, {digest, tokenId, tokenHash, completedAt: Date.now(),
+      response: {requestId: ack.requestId, httpStatus: ack.httpStatus, body: ack.body}});
+    cleanCompleted();
+    console.info(`[gw] late ack device=${deviceId} requestId=${ack.requestId} phase=${ack.status} httpStatus=${ack.httpStatus}`);
+    return;
+  }
+  if (unknownError) {
+    // 去重记录缺摘要、复位前未完成、当前仍在处理，均不能解释为已拒绝执行。
+    entry.reject(Object.assign(new Error(unknownError), {
+      status: 504, commandPublished: true,
     }));
     return;
   }
@@ -887,7 +917,6 @@ function onMqttMessage(messageTopic, payload, packet) {
     // 新鲜度以设备收到 prepare 时的 millis() 为准。Gateway 的本地计时
     // 与设备时钟起点不同，不能按 elapsedMs 丢弃 ready；即使往返较慢，
     // 也交给固件的 3 秒 freshness 校验，过期时设备会明确回 COMMAND_EXPIRED。
-    if (entry.phase !== 'prepare') return;
     if (ack.httpStatus !== 200 ||
         !Number.isInteger(ack.body.issuedAtMs) || ack.body.issuedAtMs < 0 ||
         ack.body.issuedAtMs > 0xffffffff ||
@@ -904,7 +933,7 @@ function onMqttMessage(messageTopic, payload, packet) {
       ...command, version: 2, phase: 'execute',
       issuedAtMs: ack.body.issuedAtMs, challenge: ack.body.challenge,
     }), {qos: 1, retain: false}, (error) => {
-      if (error && pending.get(requestKey(deviceId, '', ack.requestId)) === entry) {
+      if (error && pending.get(key) === entry) {
         entry.reject(Object.assign(new Error('MQTT_PUBLISH_UNCONFIRMED'), {
           status: 504, commandPublished: true,
         }));
@@ -912,21 +941,7 @@ function onMqttMessage(messageTopic, payload, packet) {
     });
     return;
   }
-  if (ack.body.error === 'REQUEST_BODY_UNKNOWN') {
-    // 旧固件去重记录没有正文摘要，不能将“不知道请求内容”缓存为拒绝执行。
-    entry.reject(Object.assign(new Error('REQUEST_BODY_UNKNOWN'), {
-      status: 504, commandPublished: true,
-    }));
-    return;
-  }
-  const result = {
-    requestId: ack.requestId,
-    httpStatus: ack.httpStatus,
-    body: ack.body && typeof ack.body === 'object' && !Array.isArray(ack.body)
-      ? ack.body
-      : { error: 'INVALID_DEVICE_RESPONSE' },
-  };
-  entry.resolve(result);
+  entry.resolve({requestId: ack.requestId, httpStatus: ack.httpStatus, body: ack.body});
 }
 
 function timeHealthSample() {
@@ -993,6 +1008,8 @@ function startMqtt() {
     if (client !== mqttClient) return;
     mqttReady = false;
     mqttTimeReady = false;
+    // 断开期间可能错过离线遗嘱；重订阅本身不是设备心跳。
+    for (const snapshot of state.values()) snapshot.offline = true;
     // 销毁旧发件箱，防止重连后补发已经超时的控制。
     client.end(true);
     for (const entry of [...pending.values()]) {
@@ -1208,7 +1225,7 @@ const server = https.createServer({
     let resetCommitted = false;
     try {
       // 阶段 1：阻断后续请求，并按原有阶段立即截断在途控制与查询（不掩盖可能已发出的 execute）。
-      for (const [pKey, entry] of [...pending.entries()]) {
+      for (const entry of [...pending.values()]) {
         if (entry.deviceId !== deviceId) continue;
         if (entry.phase === 'prepare') {
           entry.reject(Object.assign(new Error('DEVICE_AUTH_RESET'), {
@@ -1216,11 +1233,6 @@ const server = https.createServer({
             commandPublished: false,
           }));
         } else {
-          resettingUncertainRequests.set(pKey, {
-            deviceId,
-            digest: entry.digest,
-            recordedAt: Date.now(),
-          });
           entry.reject(Object.assign(new Error('DEVICE_AUTH_RESET_RESULT_UNKNOWN'), {
             status: 504,
             commandPublished: true,
@@ -1254,7 +1266,6 @@ const server = https.createServer({
 
       // 阶段 3：清理内存态与磁盘凭据文件，标记日志 completed。
       state.delete(deviceId);
-      availability.delete(deviceId);
       const prefix = `${deviceId}:`;
       for (const key of [...completed.keys()]) {
         if (key.startsWith(prefix)) completed.delete(key);
@@ -1264,12 +1275,12 @@ const server = https.createServer({
       return writeJson(response, 200, {deviceId, reset: true});
     } finally {
       const now = Date.now();
-      for (const [uKey, meta] of [...resettingUncertainRequests.entries()]) {
+      for (const [uKey, meta] of [...uncertainRequests.entries()]) {
         if (meta.deviceId !== deviceId) continue;
         // 只有重置事务真正提交才清除该设备的不确定请求记录；若重置失败回滚，原授权仍在，保留记录防同 ID 重发。
         if (resetCommitted) {
-          resettingUncertainRequests.delete(uKey);
-        } else {
+          uncertainRequests.delete(uKey);
+        } else if (meta.error === 'DEVICE_AUTH_RESET_RESULT_UNKNOWN') {
           meta.recordedAt = now;
         }
       }
@@ -1353,12 +1364,12 @@ const server = https.createServer({
         digest,
         completed,
         pending,
-        interruptedUncertain: resettingUncertainRequests,
+        interruptedUncertain: uncertainRequests,
       });
       return writeJson(response, guard.status, guard.body);
     }
     const hasRecordedRequest = completed.has(key) || pending.has(key) ||
-        resettingUncertainRequests.has(key);
+        uncertainRequests.has(key);
     const snapshot = state.get(deviceId);
     const stateAgeMs = snapshot
       ? (snapshot.ageKnown === false ? null : Math.max(0, Math.round(performance.now() - snapshot.receivedMonotonicAt)))
@@ -1377,17 +1388,18 @@ const server = https.createServer({
           : '当前仅存在重启缓存状态，尚未收到设备实时心跳，请确认设备在线后再操作',
       });
     }
-    if (!hasRecordedRequest && stateAgeMs > offlineThresholdMs) {
+    if (!hasRecordedRequest && (snapshot.offline || stateAgeMs > offlineThresholdMs)) {
       const ageSeconds = Math.round(stateAgeMs / 1000);
-      console.info(`[gw] control rejected device=${deviceId} requestId=${requestId} reason=DEVICE_OFFLINE age=${ageSeconds}s`);
+      console.info(`[gw] control rejected device=${deviceId} requestId=${requestId} reason=DEVICE_OFFLINE stateAgeMs=${stateAgeMs}`);
       return writeJson(response, 503, {
         error: 'DEVICE_OFFLINE',
         commandPublished: false,
         stateAgeMs,
-        message: `设备已离线 ${ageSeconds} 秒，请检查设备电源与网络`,
+        message: snapshot.offline ? '设备已离线，请检查设备电源与网络' :
+          `设备已离线 ${ageSeconds} 秒，请检查设备电源与网络`,
       });
     }
-    const result = await publishAndWait(command);
+    const result = await publishAndWait(command, key, digest);
     console.info(`[gw] control http success device=${deviceId} requestId=${requestId} httpStatus=200 deviceStatus=${result.httpStatus}`);
     return writeJson(response, 200, result);
   } catch (error) {

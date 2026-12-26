@@ -39,3 +39,24 @@ export function resolveControlDuringReset({
 
   return {status: 409, body: {error: 'DEVICE_RESET_IN_PROGRESS', commandPublished: false}};
 }
+
+const unknownControlErrors = new Set(['REQUEST_BODY_UNKNOWN', 'REQUEST_UNKNOWN', 'REQUEST_IN_PROGRESS']);
+
+/** Validate one final device ACK identically on the immediate and late paths. */
+export function classifyControlAck(ack) {
+  if (!ack || (ack.status !== 'applied' && ack.status !== 'rejected') ||
+      !Number.isInteger(ack.httpStatus) || ack.httpStatus < 100 || ack.httpStatus > 599 ||
+      !ack.body || typeof ack.body !== 'object' || Array.isArray(ack.body)) {
+    return {valid: false, unknownError: null};
+  }
+  const statusValid = ack.status === 'applied'
+    ? ack.httpStatus >= 200 && ack.httpStatus < 300
+    : ack.httpStatus >= 400;
+  if (!statusValid) return {valid: false, unknownError: null};
+  const unknownError = isUnknownControlError(ack.body.error) ? ack.body.error : null;
+  return {valid: true, unknownError};
+}
+
+export function isUnknownControlError(error) {
+  return typeof error === 'string' && unknownControlErrors.has(error);
+}

@@ -130,6 +130,17 @@ def certificate(cert, key, host, nas=False):
     print(cert.name, openssl('x509', '-in', cert, '-enddate', '-noout').decode().strip())
 
 
+def check_tcp_port(address, port):
+    # 恢复后旧连接可处于 TIME_WAIT。允许地址复用，但仍要验证独占监听。
+    with socket.socket() as sock:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((address, port))
+            sock.listen(1)
+        except OSError as e:
+            raise ValueError(f'无法绑定 {address}:{port}，请检查地址、端口占用和权限') from e
+
+
 def health(host, port, cert):
     # 与 App 一样仅接受当前部署的证书，不使用系统代理。
     context = ssl.create_default_context(cafile=str(cert))
@@ -273,11 +284,7 @@ class Deployment:
                 address = mapping['host_ip']
                 port = int(mapping['published'])
                 if ports:
-                    with socket.socket() as sock:
-                        try:
-                            sock.bind((address, port))
-                        except OSError as e:
-                            raise ValueError(f'无法绑定 {address}:{port}，请检查地址、端口占用和权限') from e
+                    check_tcp_port(address, port)
         https = next(int(p['published']) for p in gw['ports'] if p['target'] == 8444)
         if not self.nas:
             require(https == 8444, '当前配置码使用 8444，请核对外部 Gateway 端口')

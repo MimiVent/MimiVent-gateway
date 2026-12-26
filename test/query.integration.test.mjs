@@ -274,8 +274,8 @@ before(async () => {
       if (mode !== 'silent_prepare') ack('ready', { issuedAtMs: 123, challenge: 'd'.repeat(64) });
     } else if (mode === 'normal') {
       ack('applied', { ok: true });
-    } else if (mode === 'legacy') {
-      ack('rejected', { error: 'REQUEST_BODY_UNKNOWN' }, 409);
+    } else if (mode.startsWith('REQUEST_')) {
+      ack('rejected', { error: mode }, 409);
     }
   });
 }, { timeout: 30000 });
@@ -449,14 +449,50 @@ test('设备断线时只读查询及时失败，设备恢复后可重新查询',
     ]);
     assert.equal(result.code, 503);
     assert.equal(result.body.error, 'DEVICE_OFFLINE');
+    const stale = await request('GET', statePath);
+    assert.equal(stale.code, 200);
+    assert.equal(stale.body.stale, true);
+    assert.equal(stale.body.stateFreshness, 'stale');
+    const blockedId = randomUUID();
+    const blocked = await request('POST', controlPath, controlBody(blockedId));
+    assert.equal(blocked.code, 503);
+    assert.equal(blocked.body.error, 'DEVICE_OFFLINE');
+    assert.equal(blocked.body.commandPublished, false);
+    assert.equal(messages.has(blockedId), false);
     holdDeviceQuery = false;
     device.publish(`mimivent/v1/${deviceId}/availability`, 'online', {qos: 1, retain: false});
+    const stillOffline = await request('POST', deviceReadPath, {path});
+    assert.equal(stillOffline.code, 503);
+    assert.equal(stillOffline.body.error, 'DEVICE_OFFLINE');
+    await publishSnapshot({retain: false});
+    await delay(100);
     const retry = await request('POST', deviceReadPath, {path});
     assert.equal(retry.code, 200);
     assert.equal(retry.body.statusCode, 200);
   } finally {
     holdDeviceQuery = false;
   }
+});
+
+test('prepare 中收到设备离线后立即拒绝，迟到的 ready 不得发送 execute', async () => {
+  mode = 'silent_prepare';
+  const id = randomUUID();
+  const pending = request('POST', controlPath, controlBody(id));
+  for (let i = 0; i < 100 && !messages.get(id)?.includes('prepare'); i++) await delay(10);
+  assert.deepEqual(messages.get(id), ['prepare']);
+  device.publish(`mimivent/v1/${deviceId}/availability`, 'offline', {qos: 1, retain: false});
+  const result = await pending;
+  assert.equal(result.code, 503);
+  assert.equal(result.body.error, 'DEVICE_OFFLINE');
+  assert.equal(result.body.commandPublished, false);
+  await new Promise((resolve, reject) => device.publish(
+    `mimivent/v1/${deviceId}/ack`,
+    JSON.stringify({version: 2, requestId: id, status: 'ready', httpStatus: 200,
+      body: {issuedAtMs: 123, challenge: 'd'.repeat(64)}}),
+    {qos: 1, retain: false}, (error) => error ? reject(error) : resolve()));
+  await delay(80);
+  assert.deepEqual(messages.get(id), ['prepare']);
+  mode = 'normal';
 });
 
 test('设备上报的服务凭据与 Gateway 不一致时在 MQTT 查询前明确拒绝', async () => {
@@ -646,6 +682,37 @@ test('等待执行结果可查 pending，超时后不伪造 applied', { timeout:
   assert.match(logs, new RegExp(`requestId=${id} phase=execute error=DEVICE_ACK_TIMEOUT`));
   assert.equal((await request('GET', queryPath(id))).code, 404);
   assert.deepEqual(messages.get(id), ['prepare', 'execute']);
+  const retry = await request('POST', controlPath, controlBody(id));
+  assert.equal(retry.code, 504);
+  assert.equal(retry.body.error, 'DEVICE_ACK_TIMEOUT');
+  assert.equal(retry.body.commandPublished, true);
+  const conflict = await request('POST', controlPath, {...controlBody(id), body: 'mode=off'});
+  assert.equal(conflict.code, 409);
+  assert.equal(conflict.body.error, 'REQUEST_ID_CONFLICT');
+  assert.equal(conflict.body.commandPublished, true);
+  await new Promise((resolve, reject) => device.publish(
+    `mimivent/v1/${deviceId}/ack`,
+    JSON.stringify({version: 2, requestId: id, status: 'ready', httpStatus: 200,
+      body: {issuedAtMs: 123, challenge: 'd'.repeat(64)}}),
+    {qos: 1, retain: false}, (error) => error ? reject(error) : resolve()));
+  await new Promise((resolve, reject) => device.publish(
+    `mimivent/v1/${deviceId}/ack`,
+    JSON.stringify({version: 2, requestId: id, status: 'applied', httpStatus: 200, body: {ok: true}}),
+    {qos: 1, retain: false}, (error) => error ? reject(error) : resolve()));
+  let reconciledQuery;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    reconciledQuery = await request('GET', queryPath(id));
+    if (reconciledQuery.code === 200) break;
+    await delay(10);
+  }
+  assert.equal(reconciledQuery.code, 200);
+  assert.equal(reconciledQuery.body.status, 'applied');
+  assert.equal(reconciledQuery.body.httpStatus, 200);
+  const reconciled = await request('POST', controlPath, controlBody(id));
+  assert.equal(reconciled.code, 200);
+  assert.equal(reconciled.body.httpStatus, 200);
+  assert.deepEqual(reconciled.body.body, {ok: true});
+  assert.deepEqual(messages.get(id), ['prepare', 'execute']);
 });
 
 test('同一设备已有控制在途时拒绝不同 requestId 且不发布第二条命令', async () => {
@@ -672,15 +739,24 @@ test('同一设备已有控制在途时拒绝不同 requestId 且不发布第二
   mode = 'normal';
 });
 
-test('旧记录缺少摘要时结果保持未知，不缓存成 rejected', async () => {
-  mode = 'legacy';
-  const id = randomUUID();
-  const result = await request('POST', controlPath, controlBody(id));
-  assert.equal(result.code, 504);
-  assert.equal(result.body.commandPublished, true);
-  assert.equal((await request('GET', queryPath(id))).code, 404);
-  assert.deepEqual(messages.get(id), ['prepare', 'execute']);
-});
+for (const error of ['REQUEST_BODY_UNKNOWN', 'REQUEST_UNKNOWN', 'REQUEST_IN_PROGRESS']) {
+  test(`${error} 保持执行结果未知，迟到 ACK 不覆盖、不重发`, async () => {
+    mode = error;
+    const id = randomUUID();
+    const result = await request('POST', controlPath, controlBody(id));
+    assert.equal(result.code, 504);
+    assert.equal(result.body.error, error);
+    assert.equal(result.body.commandPublished, true);
+    await new Promise((resolve, reject) => device.publish(
+      `mimivent/v1/${deviceId}/ack`,
+      JSON.stringify({version: 2, requestId: id, status: 'applied', httpStatus: 200, body: {ok: true}}),
+      {qos: 1, retain: false}, (err) => err ? reject(err) : resolve()));
+    await delay(80);
+    assert.equal((await request('GET', queryPath(id))).code, 404);
+    assert.deepEqual(await request('POST', controlPath, controlBody(id)), result);
+    assert.deepEqual(messages.get(id), ['prepare', 'execute']);
+  });
+}
 
 test('网关运行期间同 ID 改正文必须冲突', async () => {
   mode = 'normal';
