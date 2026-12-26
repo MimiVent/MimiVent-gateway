@@ -1,5 +1,12 @@
 # 更新记录
 
+## MimiVent Gateway v0.2.2
+
+- 控制回执链路补充测试（test/control_ack.test.mjs），覆盖 ready/applied 阶段的共享校验与未知结果保留。
+- 调整重置守卫与控制请求的交互，重置期间并发控制请求先查原请求阶段。
+- 运维脚本补充双环境检查项，OPERATIONS.md 同步。
+- 已在线上 Remote 部署实测：/api/timed 控制 ready 174ms、applied 887ms，httpStatus 200。
+
 ## MimiVent Gateway v0.2.1
 
 - 改进凭据迁移、设备重置与在途控制的处理。设备离线通知到达时，及时结束该设备正在等待的只读查询。
